@@ -4,6 +4,7 @@ import { deferred, loadHookModule, settlePromises } from '../../../tests/helpers
 import { isStandardCodexOAuthAccount } from '../../types/codex';
 import type { CodexSessionUsageQuery, CodexSessionUsageReport } from '../../types/codex';
 import { buildCodexSessionUsageQuery } from '../../utils/codexSessionUsageQuery';
+import { createInitialSessionUsageCheck } from '../../utils/codexSessionUsageCheck';
 import * as usageFormat from '../../utils/codexSessionUsageFormat';
 import type { CodexSessionUsageRange } from '../../utils/codexStatsRangePreference';
 
@@ -57,6 +58,7 @@ function sessionUsageHarness(invoke: (
         buildCodexSessionUsageQuery(range, id, now),
     },
     '../../utils/codexSessionUsageFormat': usageFormat,
+    '../../utils/codexSessionUsageCheck': { createInitialSessionUsageCheck },
     './CodexUsageTrend': {},
     '../../utils/codexStatsRangePreference': { normalizeCodexSessionUsageRange: () => 'all' },
     '../../hooks/useDurableUiSetting': { useDurableUiSetting: () => 'all' },
@@ -201,6 +203,7 @@ test('official lifetime usage follows the chosen OAuth account and distinguishes
     '../../types/codex': { isStandardCodexOAuthAccount },
     '../../utils/codexSessionUsageQuery': {},
     '../../utils/codexSessionUsageFormat': usageFormat,
+    '../../utils/codexSessionUsageCheck': { createInitialSessionUsageCheck },
     './CodexUsageTrend': {},
     '../../utils/codexStatsRangePreference': {},
     '../../hooks/useDurableUiSetting': {},
