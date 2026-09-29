@@ -3,12 +3,12 @@
 //! SQLite triggers cover updates, repricing, deletes and interrupted transactions.
 use rusqlite::{Connection, OptionalExtension};
 
-pub(crate) struct Metric {
+pub struct Metric {
     pub name: &'static str,
     pub expression: &'static str,
     pub real: bool,
 }
-pub(crate) struct Rollup {
+pub struct Rollup {
     pub source: &'static str,
     pub prefix: &'static str,
     pub width: i64,
@@ -17,7 +17,16 @@ pub(crate) struct Rollup {
 }
 
 impl Rollup {
-    pub(crate) fn ensure(&self, conn: &Connection) -> rusqlite::Result<()> {
+    pub fn ensure(&self, conn: &Connection) -> rusqlite::Result<()> {
+        self.ensure_with_max(conn, None)
+    }
+
+    /// Session reports also need the largest individual request in a bucket.
+    pub(crate) fn ensure_with_max(
+        &self,
+        conn: &Connection,
+        maximum: Option<&str>,
+    ) -> rusqlite::Result<()> {
         let p = self.prefix;
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -62,7 +71,13 @@ impl Rollup {
         let additions = self
             .metrics
             .iter()
-            .map(|m| format!("{0}={0}+excluded.{0}", m.name))
+            .map(|m| {
+                if Some(m.name) == maximum {
+                    format!("{0}=MAX({0},excluded.{0})", m.name)
+                } else {
+                    format!("{0}={0}+excluded.{0}", m.name)
+                }
+            })
             .collect::<Vec<_>>()
             .join(",");
         let source = self.source;
@@ -70,13 +85,13 @@ impl Rollup {
         let dimension_values = self
             .dimensions
             .iter()
-            .map(|d| format!("trim(s.{d})"))
+            .map(|d| format!("COALESCE(trim(s.{d}),'')"))
             .collect::<Vec<_>>()
             .join(",");
         let group_match = self
             .dimensions
             .iter()
-            .map(|d| format!("{p}_buckets.{d}=trim(s.{d})"))
+            .map(|d| format!("{p}_buckets.{d}=COALESCE(trim(s.{d}),'')"))
             .collect::<Vec<_>>()
             .join(" AND ");
         let bucket_key = format!("(timestamp,{dims})=(SELECT {bucket},{dimension_values} FROM {source} s WHERE s.rowid=OLD.log_id)");
@@ -84,6 +99,15 @@ impl Rollup {
             .metrics
             .iter()
             .map(|m| {
+                if Some(m.name) == maximum {
+                    return format!(
+                        "{0}=COALESCE((SELECT MAX({1}) FROM {source} s
+                         WHERE s.timestamp>={p}_buckets.timestamp AND s.timestamp<{p}_buckets.timestamp+{width}
+                         AND s.rowid!=OLD.log_id AND {group_match}
+                         AND EXISTS(SELECT 1 FROM {p}_members m WHERE m.log_id=s.rowid)),0)",
+                        m.name, m.expression.replace('$', "s."), width=self.width
+                    );
+                }
                 format!(
                     "{0}={0}-(SELECT {1} FROM {source} s WHERE s.rowid=OLD.log_id)",
                     m.name,
@@ -136,7 +160,7 @@ impl Rollup {
         tx.commit()
     }
 
-    pub(crate) fn ready(&self, conn: &Connection) -> bool {
+    pub fn ready(&self, conn: &Connection) -> bool {
         conn.query_row(
             &format!("SELECT complete FROM {}_state WHERE id=1", self.prefix),
             [],
@@ -145,7 +169,7 @@ impl Rollup {
         .unwrap_or(false)
     }
 
-    pub(crate) fn batch(&self, conn: &Connection) -> rusqlite::Result<bool> {
+    pub fn batch(&self, conn: &Connection) -> rusqlite::Result<bool> {
         let p = self.prefix;
         let tx = conn.unchecked_transaction()?;
         let (cursor, complete): (i64, bool) = tx.query_row(
@@ -172,9 +196,10 @@ impl Rollup {
 
     /// Exact endpoints use source rows; only fully enclosed UTC minutes use
     /// buckets. A timezone change requires no rewrite of UTC projections.
-    pub(crate) fn select(&self, conn: &Connection, start: i64, end: i64) -> String {
+    pub fn select(&self, conn: &Connection, start: i64, end: i64) -> String {
         let p = self.prefix;
-        let first = start.saturating_add(self.width - 1) / self.width * self.width;
+        // SQLite truncates toward zero, so use raw rows around the Unix epoch.
+        let first = (start.saturating_add(self.width - 1) / self.width * self.width).max(self.width);
         let last = end.saturating_add(1) / self.width * self.width;
         let dims = self.dimensions.join(",");
         let names = self
@@ -192,7 +217,7 @@ impl Rollup {
         let dimension_values = self
             .dimensions
             .iter()
-            .map(|d| format!("trim(s.{d}) AS {d}"))
+            .map(|d| format!("COALESCE(trim(s.{d}),'') AS {d}"))
             .collect::<Vec<_>>()
             .join(",");
         let source = self.source;

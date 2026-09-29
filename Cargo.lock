@@ -1046,6 +1046,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cockpit-session-usage"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "iana-time-zone",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
 name = "cockpit-tools"
 version = "1.7.2"
 dependencies = [
@@ -1060,6 +1074,7 @@ dependencies = [
  "brotli",
  "cbc",
  "chrono",
+ "cockpit-session-usage",
  "core-foundation 0.10.1",
  "crypto_box",
  "dirs 5.0.1",
