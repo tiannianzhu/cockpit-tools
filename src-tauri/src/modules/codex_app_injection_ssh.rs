@@ -17,18 +17,28 @@ fn current(account: &CodexAccount) -> bool {
     crate::modules::ssh_server::is_current_sync_account(account)
 }
 
-async fn resolve_endpoint(
-    host: &str,
-    explicit: Option<&SshServer>,
-) -> Result<identity::Endpoint, String> {
+fn endpoint_command(host: &str, explicit: Option<&SshServer>) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("ssh");
     command.args(["-G", "-o", "CanonicalizeHostname=no"]);
     if let Some(server) = explicit {
-        command.args(["-l", &server.username, "-p", &server.port.to_string()]);
+        if !server.username.is_empty() {
+            command.args(["-l", &server.username]);
+        }
+        if server.port > 0 {
+            command.args(["-p", &server.port.to_string()]);
+        }
     }
     command.args(["--", host]);
     #[cfg(target_os = "windows")]
     command.creation_flags(0x0800_0000);
+    command
+}
+
+async fn resolve_endpoint(
+    host: &str,
+    explicit: Option<&SshServer>,
+) -> Result<identity::Endpoint, String> {
+    let command = endpoint_command(host, explicit);
     let output =
         crate::modules::ssh_server::command_output(command, Duration::from_secs(3), None).await?;
     if !output.status.success() {
@@ -177,10 +187,12 @@ fn projected_chatgpt_identity(
 
 fn reconnect_request(
     account: &CodexAccount,
-    bundle: &CodexAccountProjectionBundle,
+    bundle: Option<&CodexAccountProjectionBundle>,
     id: String,
 ) -> Result<ReconnectRequest, String> {
-    if account.is_api_key_auth() && account.bound_oauth_account_id.is_some() {
+    if let Some(bundle) =
+        bundle.filter(|_| account.is_api_key_auth() && account.bound_oauth_account_id.is_some())
+    {
         // The routing account and the uploaded login can belong to different accounts.
         if let Some(identity) = projected_chatgpt_identity(bundle)? {
             return Ok(ReconnectRequest { id, identity });
@@ -189,7 +201,7 @@ fn reconnect_request(
     let oauth = !account.is_api_key_auth()
         && !account.is_agent_identity_auth()
         && !account.is_web_session_auth();
-    if oauth {
+    if let Some(bundle) = bundle.filter(|_| oauth) {
         if let Ok(Some(projected)) = projected_chatgpt_identity(bundle) {
             return Ok(ReconnectRequest {
                 id,
@@ -342,7 +354,7 @@ async fn projected_owner(profile: &Path) -> Option<String> {
 pub(super) async fn refresh(
     server: &SshServer,
     account: &CodexAccount,
-    bundle: &CodexAccountProjectionBundle,
+    bundle: Option<&CodexAccountProjectionBundle>,
     wait_for_desktop: bool,
 ) -> Result<bool, String> {
     let mut waiting_on = "desktop_startup";
@@ -391,6 +403,7 @@ pub(super) async fn refresh(
 mod tests {
     use super::*;
     use crate::models::codex::{CodexAuthMode, CodexTokens};
+    use crate::models::ssh_server::SshAuthConfig;
     use crate::modules::codex_account::CodexProjectionFile;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
@@ -448,6 +461,20 @@ mod tests {
     }
 
     #[test]
+    fn oauth_reconnect_prefers_projected_workspace_and_falls_back_without_a_bundle() {
+        let mut account = api_key_account();
+        account.auth_mode = CodexAuthMode::OAuth;
+        account.bound_oauth_account_id = None;
+        account.account_id = Some("original-workspace".into());
+        let bundle = projection(&account, oauth_auth_file(json!({})), "");
+
+        let projected = reconnect_request(&account, Some(&bundle), "request".into()).unwrap();
+        assert_eq!(projected.identity.account_id.as_deref(), Some("oauth-workspace"));
+        let original = reconnect_request(&account, None, "request".into()).unwrap();
+        assert_eq!(original.identity.account_id.as_deref(), Some("original-workspace"));
+    }
+
+    #[test]
     fn reconnect_uses_the_projected_oauth_identity_for_a_bound_api_key() {
         let account = api_key_account();
         let bundle = projection(
@@ -456,7 +483,7 @@ mod tests {
             "model_provider = 'relay'\n[model_providers.relay]\nrequires_openai_auth = true\n",
         );
 
-        let request = reconnect_request(&account, &bundle, "request".into()).unwrap();
+        let request = reconnect_request(&account, Some(&bundle), "request".into()).unwrap();
         assert_eq!(request.identity.auth_kind, Some("chatgpt"));
         assert_eq!(
             request.identity.email.as_deref(),
@@ -473,7 +500,7 @@ mod tests {
         let account = api_key_account();
         let bundle = projection(&account, oauth_auth_file(json!({})), "");
 
-        let request = reconnect_request(&account, &bundle, "request".into()).unwrap();
+        let request = reconnect_request(&account, Some(&bundle), "request".into()).unwrap();
         assert_eq!(request.identity.auth_kind, Some("chatgpt"));
         assert_eq!(request.identity.email, None);
         assert_eq!(
@@ -491,7 +518,7 @@ mod tests {
             "",
         );
 
-        let request = reconnect_request(&account, &bundle, "request".into()).unwrap();
+        let request = reconnect_request(&account, Some(&bundle), "request".into()).unwrap();
         assert_eq!(request.identity.auth_kind, Some("apiKey"));
         assert_eq!(request.identity.email, None);
     }
@@ -505,8 +532,66 @@ mod tests {
             "model_provider = 'relay'\n[model_providers.relay]\nrequires_openai_auth = false\n",
         );
 
-        let request = reconnect_request(&account, &bundle, "request".into()).unwrap();
+        let request = reconnect_request(&account, Some(&bundle), "request".into()).unwrap();
         assert_eq!(request.identity.auth_kind, Some("apiKey"));
         assert_eq!(request.identity.email, None);
+    }
+
+    #[test]
+    fn api_service_profile_binding_can_be_refreshed() {
+        let binding = crate::modules::codex_instance::CODEX_API_SERVICE_BIND_ACCOUNT_ID;
+        assert_eq!(bind_account_id_value(Some(binding)), None);
+        assert!(profile_binding_matches(Some(binding), binding));
+        assert!(profile_binding_matches(Some(&format!(" {binding} ")), binding));
+    }
+
+    #[test]
+    fn account_profile_binding_accepts_its_provider_gateway() {
+        assert!(profile_binding_matches(Some("account-one"), "account-one"));
+        assert!(profile_binding_matches(Some("__provider_gateway__:account-one"), "account-one"));
+    }
+
+    #[test]
+    fn changed_or_missing_profile_binding_is_rejected() {
+        let service = crate::modules::codex_instance::CODEX_API_SERVICE_BIND_ACCOUNT_ID;
+        assert!(!profile_binding_matches(Some("account-one"), service));
+        assert!(!profile_binding_matches(Some(service), "account-one"));
+        assert!(!profile_binding_matches(Some("account-two"), "account-one"));
+        assert!(!profile_binding_matches(Some("__provider_gateway__:__api_service__"), service));
+        assert!(!profile_binding_matches(None, service));
+        assert!(!profile_binding_matches(Some(" "), service));
+    }
+
+    #[test]
+    fn endpoint_lookup_preserves_inherited_and_explicit_ssh_identity() {
+        let mut server = SshServer {
+            id: "fixture".into(),
+            name: "fixture-alias".into(),
+            host: "fixture-alias".into(),
+            username: String::new(),
+            port: 0,
+            codex_home: "~/.codex".into(),
+            auth: SshAuthConfig::Agent,
+            sync_on_codex_switch: true,
+            builtin_openai_relay: false,
+            created_at: 1,
+            updated_at: 1,
+            last_sync: None,
+        };
+        let inherited = endpoint_command(&server.host, Some(&server));
+        assert_eq!(
+            inherited.as_std().get_args().collect::<Vec<_>>(),
+            ["-G", "-o", "CanonicalizeHostname=no", "--", "fixture-alias"]
+        );
+        server.username = "fixture-user".into();
+        server.port = 2222;
+        let explicit = endpoint_command(&server.host, Some(&server));
+        assert_eq!(
+            explicit.as_std().get_args().collect::<Vec<_>>(),
+            [
+                "-G", "-o", "CanonicalizeHostname=no", "-l", "fixture-user", "-p", "2222", "--",
+                "fixture-alias"
+            ]
+        );
     }
 }

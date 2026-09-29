@@ -18,6 +18,8 @@ import { CodexOverviewTabsHeader } from "../components/CodexOverviewTabsHeader";
 import { CodexInstancesContent } from "./CodexInstancesPage";
 import { CodexLaunchPreviewModal } from "../components/codex/CodexLaunchPreviewModal";
 import { AccountFormReadDialog } from "../components/AccountFormReadDialog";
+import { CodexSshServersPanel } from "../components/codex/CodexSshServersPanel";
+import { CODEX_OPEN_HOSTS_EVENT, takePendingCodexHostsRequest } from "../utils/codexHostNavigation";
 import { CodexSessionManager } from "../components/codex/CodexSessionManager";
 import { CodexCliLaunchDialog } from "../components/codex/CodexCliLaunchDialog";
 import { CodexWakeupContent } from "../components/codex/CodexWakeupContent";
@@ -155,6 +157,14 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
     window.addEventListener('codex:open-builtin-page', openPage);
     return () => window.removeEventListener('codex:open-builtin-page', openPage);
   }, [pageRegistry, setActiveTab]);
+  useEffect(() => {
+    const openHosts = () => {
+      if (takePendingCodexHostsRequest()) setActiveTab("hosts");
+    };
+    window.addEventListener(CODEX_OPEN_HOSTS_EVENT, openHosts);
+    openHosts();
+    return () => window.removeEventListener(CODEX_OPEN_HOSTS_EVENT, openHosts);
+  }, [setActiveTab]);
   /** 启动预览里的 OAuth 绑定信息（仅 API Key 账号展示）。 */
   const launchPreviewOAuthBindingAccount =
     activeLaunchPreviewAccount && isCodexApiKeyAccount(activeLaunchPreviewAccount)
@@ -1064,6 +1074,7 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
         />
       )}
 
+      {activeTab === "hosts" && <CodexSshServersPanel />}
       {activeTab === "sessions" && (
         <CodexSessionManager initialView={sessionUsageRequested ? "usage" : "list"} />
       )}

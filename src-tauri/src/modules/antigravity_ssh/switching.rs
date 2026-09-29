@@ -1,5 +1,5 @@
 use super::{settings, windows, DiscoveredTarget, Outcome, SshTarget, SwitchResult, SyncConfig};
-use crate::modules::{account, antigravity_credential, codex_ssh};
+use crate::modules::{account, antigravity_credential, ssh_server};
 use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
@@ -68,7 +68,7 @@ impl RemoteHelper {
         let mut child = command
             .arg(format!(
                 "python3 -I -c {} {mode}",
-                codex_ssh::shell_single_quote(REMOTE_HELPER)
+                ssh_server::shell_quote(REMOTE_HELPER)
             ))
             .kill_on_drop(true)
             .stdin(Stdio::piped())
