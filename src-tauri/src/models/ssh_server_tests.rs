@@ -23,6 +23,8 @@ fn legacy_selection_migrates_and_explicit_empty_multiple_selection_wins() {
 #[test]
 fn uploaded_credentials_with_a_failed_refresh_require_another_sync() {
     let mut result = SshCodexSyncResult {
+        job_id: "fixture".into(),
+        stage: SshSyncStage::Failed,
         server_id: "fixture".into(),
         server_name: "Fixture".into(),
         account_id: "codex_local_access_runtime".into(),
