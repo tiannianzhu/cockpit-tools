@@ -410,6 +410,10 @@ pub fn delete_instance(instance_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+#[path = "minimax_code_instance_tests.rs"]
+mod minimax_code_instance_tests;
+
 pub fn delete_instance_directory(dir_path: &Path) -> Result<(), String> {
     if !dir_path.exists() {
         return Ok(());
@@ -423,6 +427,10 @@ pub fn delete_instance_directory(dir_path: &Path) -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(test)]
+    if let Some(result) = minimax_code_instance_tests::trash_fixture(dir_path) {
+        return result;
+    }
     trash::delete(dir_path).map_err(|err| format!("移动实例目录到回收站失败: {}", err))
 }
 

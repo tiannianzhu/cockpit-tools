@@ -42,6 +42,7 @@
     "i18next": "^25.7.4",
     "jsqr": "^1.4.0",
     "lucide-react": "^0.562.0",
+    "markdown-to-jsx": "^9.12.0",
     "otpauth": "^9.5.0",
     "otplib": "^13.4.0",
     "overlayscrollbars": "2.17.0",

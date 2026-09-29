@@ -1,10 +1,10 @@
 use super::{
     collect_instances, load_thread_snapshots, normalize_session_id_list,
-    read_token_stats_from_rollout, rollout_reader, CachedRolloutPath, CodexSessionTokenStats,
+    read_token_stats_from_rollout, rollout, CachedRolloutPath, CodexSessionTokenStats,
     CodexSyncInstance, TokenStatsCacheEntry, SESSION_DIRS, SESSION_ROLLOUT_PATH_CACHE,
     TOKEN_STATS_CACHE,
 };
-use crate::modules::codex_session_usage;
+use crate::modules::{codex_session_index, codex_session_usage};
 use rusqlite::{params_from_iter, Connection, OpenFlags};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
@@ -79,7 +79,7 @@ pub fn get_session_token_stats_across_instances(
     lookup.resolve(cached_candidates, false);
     // A path known to be unique only needs rediscovery if it disappeared.
     for (id, path) in listed_paths {
-        if lookup.pending.contains(&id) && path.is_file() {
+        if lookup.pending.contains(&id) && rollout::resolve_path(&path).is_ok() {
             lookup.pending.remove(&id);
         }
     }
@@ -165,12 +165,7 @@ impl TokenStatsLookup {
 }
 
 fn lookup_thread_paths(root: &Path, pending: &HashSet<String>) -> Vec<(String, PathBuf)> {
-    let Some(database) = [
-        root.join("state_5.sqlite"),
-        root.join("sqlite/state_5.sqlite"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file()) else {
+    let Ok(Some(database)) = codex_session_index::index_path(root) else {
         return Vec::new();
     };
     let Ok(conn) = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
@@ -205,41 +200,38 @@ fn lookup_thread_paths(root: &Path, pending: &HashSet<String>) -> Vec<(String, P
 }
 
 fn resolve_existing_rollout_path(path: &Path, rollout_roots: &[PathBuf]) -> Option<PathBuf> {
-    let plain = if rollout_reader::is_compressed(path) {
-        path.with_extension("")
-    } else {
-        path.to_path_buf()
-    };
+    let plain = rollout::logical_path(path);
     if plain
         .extension()
         .is_none_or(|extension| extension != "jsonl")
     {
         return None;
     }
-    [plain.clone(), plain.with_extension("jsonl.zst")]
-        .into_iter()
-        .find(|candidate| {
-            candidate.is_file()
-                && candidate.canonicalize().is_ok_and(|resolved| {
-                    rollout_roots.iter().any(|root| resolved.starts_with(root))
-                })
-        })
+    let physical = rollout::resolve_path(&plain).ok()?;
+    let canonical = physical.canonicalize().ok()?;
+    rollout_roots
+        .iter()
+        .any(|root| canonical.starts_with(root))
+        .then_some(physical)
 }
 
 fn load_token_stats(paths: HashSet<&PathBuf>) -> HashMap<PathBuf, TokenTotals> {
     let mut stats = HashMap::new();
     let mut checkpoint_candidates = HashMap::new();
     for path in paths {
-        let Ok(metadata) = fs::metadata(path) else {
+        let Ok(physical) = rollout::resolve_path(path) else {
             continue;
         };
-        match read_cached_token_stats_from_memory(path, &metadata) {
+        let Ok(metadata) = fs::metadata(&physical) else {
+            continue;
+        };
+        match read_cached_token_stats_from_memory(&physical, &metadata) {
             Some(Some(totals)) => {
                 stats.insert(path.clone(), totals);
             }
             Some(None) => {}
             None => {
-                checkpoint_candidates.insert(path.clone(), metadata);
+                checkpoint_candidates.insert(path.clone(), (physical, metadata));
             }
         }
     }
@@ -247,16 +239,17 @@ fn load_token_stats(paths: HashSet<&PathBuf>) -> HashMap<PathBuf, TokenTotals> {
     let paths = checkpoint_candidates.keys().cloned().collect::<Vec<_>>();
     let persisted = codex_session_usage::lookup_cached_rollout_token_stats(&paths);
     let mut need_rollout_read = Vec::new();
-    for (path, metadata) in checkpoint_candidates {
+    for (path, (physical, metadata)) in checkpoint_candidates {
         // Recheck the identity after SQLite's validation before backfilling memory.
         // The stored metadata predates the query, so later edits invalidate the entry.
         if let Some(&totals) = persisted.get(&path).filter(|_| {
-            fs::metadata(&path).is_ok_and(|current| {
-                current.len() == metadata.len()
-                    && current.modified().ok() == metadata.modified().ok()
-            })
+            rollout::resolve_path(&path).is_ok_and(|current| current == physical)
+                && fs::metadata(&physical).is_ok_and(|current| {
+                    current.len() == metadata.len()
+                        && current.modified().ok() == metadata.modified().ok()
+                })
         }) {
-            store_token_stats_in_memory(&path, &metadata, Some(totals));
+            store_token_stats_in_memory(&physical, &metadata, Some(totals));
             stats.insert(path, totals);
         } else {
             need_rollout_read.push(path);
@@ -302,3 +295,7 @@ fn read_rollout_stats(paths: Vec<PathBuf>) -> Vec<(PathBuf, TokenTotals)> {
             .collect()
     })
 }
+
+#[cfg(test)]
+#[path = "codex_session_token_stats_tests.rs"]
+mod tests;

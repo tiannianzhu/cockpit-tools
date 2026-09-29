@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tokio_tungstenite::tungstenite::{client, Message, WebSocket};
+use tokio_tungstenite::tungstenite::{client, protocol::WebSocketConfig, Message, WebSocket};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -63,27 +63,14 @@ pub(crate) async fn reload_extensions(home: &Path, kind: ReloadKind) -> ReloadSt
 
 fn exchange<S: Read + Write>(io: S, home: &Path, kind: ReloadKind) -> Result<(), ReloadState> {
     let deadline = Instant::now() + Duration::from_secs(5);
-    let (mut socket, _) = client("ws://localhost/rpc", io).map_err(|_| ReloadState::Failed)?;
+    let mut socket = connect_control_websocket(io, None).map_err(|_| ReloadState::Failed)?;
     let reply = request(
         &mut socket,
         deadline,
         1,
-        json!({
-            "method": "initialize", "params": {
-                "clientInfo":{"name":"cockpit-tools","version":env!("CARGO_PKG_VERSION")},
-                "capabilities":null
-            }
-        }),
+        json!({"method": "initialize", "params": initialize_params(Value::Null)}),
     )?;
-    // Codex can place a symlink at the control socket for long profile paths.
-    // Validate the home returned by the peer before sending a mutating request.
-    let peer = reply["codexHome"]
-        .as_str()
-        .ok_or(ReloadState::Unavailable)?;
-    if Path::new(peer) != home
-        && !std::fs::canonicalize(peer)
-            .is_ok_and(|p| std::fs::canonicalize(home).is_ok_and(|h| p == h))
-    {
+    if !control_peer_home_matches(&reply, home).ok_or(ReloadState::Unavailable)? {
         return Err(ReloadState::Failed);
     }
     socket
@@ -96,6 +83,33 @@ fn exchange<S: Read + Write>(io: S, home: &Path, kind: ReloadKind) -> Result<(),
     } else {
         Err(ReloadState::Failed)
     }
+}
+
+pub(crate) fn connect_control_websocket<S: Read + Write>(
+    io: S,
+    config: Option<WebSocketConfig>,
+) -> Result<WebSocket<S>, String> {
+    client::client_with_config("ws://localhost/rpc", io, config)
+        .map(|(socket, _)| socket)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn initialize_params(capabilities: Value) -> Value {
+    json!({
+        "clientInfo": {"name": "cockpit-tools", "version": env!("CARGO_PKG_VERSION")},
+        "capabilities": capabilities,
+    })
+}
+
+// Long profile paths may use a symlink to the actual socket. Validate the
+// workspace returned by the peer before sending a mutating request.
+pub(crate) fn control_peer_home_matches(reply: &Value, home: &Path) -> Option<bool> {
+    let peer = Path::new(reply["codexHome"].as_str()?);
+    Some(
+        peer == home
+            || std::fs::canonicalize(peer)
+                .is_ok_and(|peer| std::fs::canonicalize(home).is_ok_and(|home| peer == home)),
+    )
 }
 
 fn request<S: Read + Write>(

@@ -5,22 +5,6 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 pub(super) const METADATA_LIMIT: u64 = 1024 * 1024;
-pub(super) const COMPRESSED_TOKEN_RECORD_LIMIT: usize = 1024 * 1024;
-
-pub(super) fn token_totals(info: &serde_json::Value) -> Option<(u64, u64, u64)> {
-    let usage = info.get("total_token_usage")?;
-    let count = |key: &str| {
-        usage
-            .get(key)
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0)
-    };
-    Some((
-        count("input_tokens"),
-        count("output_tokens"),
-        count("total_tokens"),
-    ))
-}
 
 // Detect the frame itself: restore/import staging files deliberately use .tmp.
 pub(in crate::modules) fn open(path: &Path) -> io::Result<Box<dyn Read>> {
@@ -78,13 +62,7 @@ pub(in crate::modules) fn is_compressed(path: &Path) -> bool {
 // The official state DB points at the current physical rollout after revert.
 // Only use paths to choose among files already discovered under this profile.
 pub(super) fn current_heads(root: &Path) -> Result<HashMap<String, PathBuf>, String> {
-    let database = [
-        root.join("state_5.sqlite"),
-        root.join("sqlite/state_5.sqlite"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file());
-    let Some(database) = database else {
+    let Some(database) = super::codex_session_index::index_path(root)? else {
         return Ok(HashMap::new());
     };
     let connection = rusqlite::Connection::open_with_flags(
@@ -109,15 +87,7 @@ pub(super) fn current_heads(root: &Path) -> Result<HashMap<String, PathBuf>, Str
         if heads.len() >= 250000 {
             return Err("rollout head catalogue exceeds bounded scan".into());
         }
-        let path = PathBuf::from(path);
-        heads.insert(
-            id,
-            if path.is_absolute() {
-                path
-            } else {
-                root.join(path)
-            },
-        );
+        heads.insert(id, root.join(path));
     }
     Ok(heads)
 }
@@ -227,6 +197,29 @@ mod tests {
             assert_eq!(same_storage_path(a, b), expected, "{left} vs {right}");
             assert_eq!(same_storage_path(b, a), expected, "{right} vs {left}");
         }
+    }
+
+    #[test]
+    fn current_heads_uses_latest_index_in_sqlite_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let sqlite = temp.path().join("sqlite");
+        std::fs::create_dir(&sqlite).unwrap();
+        let old = rusqlite::Connection::open(sqlite.join("state_9.sqlite")).unwrap();
+        old.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT)", [])
+            .unwrap();
+        let latest = rusqlite::Connection::open(sqlite.join("state_12.sqlite")).unwrap();
+        latest
+            .execute_batch(
+                "CREATE TABLE threads (id TEXT, rollout_path TEXT);
+                 INSERT INTO threads VALUES ('shared', 'sessions/current.jsonl');",
+            )
+            .unwrap();
+
+        let heads = current_heads(temp.path()).unwrap();
+        assert_eq!(
+            heads.get("shared"),
+            Some(&temp.path().join("sessions/current.jsonl"))
+        );
     }
 
     #[cfg(windows)]

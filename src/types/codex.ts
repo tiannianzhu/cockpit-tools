@@ -517,8 +517,10 @@ export interface CodexSessionLocation {
 }
 
 export interface CodexSessionRecord {
+  parentThreadId?: string | null;
+  archived?: boolean;
   sessionId: string;
-  /** conversation | external | subagent */
+  /** conversation | external | subagent | attached */
   sessionKind?: string;
   title: string;
   cwd: string;
@@ -535,6 +537,9 @@ export interface CodexSessionSearchOptions {
 }
 
 export interface CodexSessionTokenStats {
+  /** Lifetime estimate for this session only, excluding child agents. */
+  estimatedCostUsd?: number | null;
+  byModel?: CodexSessionUsageBreakdownRow[];
   sessionId: string;
   inputTokens: number;
   outputTokens: number;
@@ -603,6 +608,7 @@ export interface CodexSessionUsagePage {
 }
 
 export interface CodexSessionUsageReport {
+  sessionTokens?: CodexSessionTokenStats[];
   totals: CodexSessionUsageTotals;
   byModel: CodexSessionUsageBreakdownRow[];
   byInstance: CodexSessionUsageBreakdownRow[];
@@ -646,15 +652,12 @@ export interface CodexInstanceTargetThreadSyncSummary {
 }
 
 export interface CodexSessionTrashSummary {
+  failures?: string[];
   requestedSessionCount: number;
   trashedSessionCount: number;
   trashedInstanceCount: number;
   /** 运行中、删除后可能需要在客户端刷新才可见的实例数。 */
   runningInstanceCount?: number;
-  /** 官方删除未完成、已回退到文件方式删除的实例数。 */
-  officialDeleteFallbackInstanceCount?: number;
-  /** 官方侧边栏索引重建失败的实例数。 */
-  metadataRebuildFailedInstanceCount?: number;
   trashDirs: string[];
   message: string;
 }
@@ -665,6 +668,8 @@ export interface CodexTrashedSessionLocation {
 }
 
 export interface CodexTrashedSessionRecord {
+  parentThreadId?: string | null;
+  sessionKind?: string;
   sessionId: string;
   title: string;
   cwd: string;
