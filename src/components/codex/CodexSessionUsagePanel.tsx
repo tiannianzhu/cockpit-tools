@@ -1,4 +1,5 @@
 import { buildCodexSessionUsageQuery as buildUsageQuery } from '../../utils/codexSessionUsageQuery';
+import { createInitialSessionUsageCheck } from '../../utils/codexSessionUsageCheck';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
@@ -11,6 +12,7 @@ import { useCodexAccountStore } from '../../stores/useCodexAccountStore';
 import { isStandardCodexOAuthAccount } from '../../types/codex';
 import type {
   CodexSessionUsageQuery,
+  CodexSessionUsageSyncResult,
   CodexSessionUsageReport,
   CodexSessionUsageBreakdownRow,
 } from '../../types/codex';
@@ -54,6 +56,20 @@ function resolveUnpricedSessionUsageTitleKey(report: CodexSessionUsageReport | n
   const hasPricedModel = report?.byModel.some((row) => row.estimatedCostUsd != null) ?? false;
   return hasPricedModel ? `${ANALYSIS}.unpriced` : `${ANALYSIS}.noModelPricing`;
 }
+
+export interface SessionUsageSource {
+  querySessionUsage: (query: CodexSessionUsageQuery) => Promise<CodexSessionUsageReport>;
+  syncSessionUsage: (options: { rebuild?: boolean; query?: CodexSessionUsageQuery }) => Promise<CodexSessionUsageSyncResult>;
+}
+
+// List and detail views share one initial check per mounted manager.
+export function useInitialSessionUsageCheck(source: SessionUsageSource = codexInstanceService) {
+  return useMemo(() => createInitialSessionUsageCheck(
+    () => source.syncSessionUsage({ rebuild: false }),
+  ), [source]);
+}
+
+type InitialUsageCheck = () => Promise<CodexSessionUsageSyncResult | undefined>;
 
 function TokenAmount({
   value,
@@ -241,13 +257,20 @@ function UsageBreakdownTable({
 }
 
 export function CodexSessionUsageSummary({
+  initialCheck,
   onOpenDetail,
+  source = codexInstanceService,
+  onReport,
 }: {
+  initialCheck?: InitialUsageCheck;
   onOpenDetail: () => void;
+  source?: SessionUsageSource;
+  onReport?: (report: CodexSessionUsageReport) => void;
 }) {
   const { t, i18n } = useTranslation();
   const lang = i18n.resolvedLanguage || i18n.language || 'zh-CN';
   const [report, setReport] = useState<CodexSessionUsageReport | null>(null);
+  const [summaryError, setSummaryError] = useState('');
   const [loadState, setLoadState] = useState<SessionUsageSummaryLoadState>('scanning');
   const range = normalizeCodexSessionUsageRange(useDurableUiSetting(CODEX_SESSION_USAGE_RANGE_STORAGE_KEY));
   const query = useMemo(() => buildUsageQuery(range, ''), [range]);
@@ -255,29 +278,35 @@ export function CodexSessionUsageSummary({
   useEffect(() => {
     let cancelled = false;
     setLoadState('scanning');
+    setSummaryError('');
     void (async () => {
       let trusted = false;
       try {
-        const cached = await codexInstanceService.querySessionUsage(query);
+        const cached = await source.querySessionUsage(query);
         if (cancelled) return;
         trusted = hasTrustedSessionUsageCache(cached);
         setReport(cached);
+        onReport?.(cached);
         setLoadState(trusted ? 'updating' : 'scanning');
       } catch {
         if (!cancelled) setReport(null);
       }
       try {
-        const synced = await codexInstanceService.syncSessionUsage({
-          rebuild: false,
-          query,
-        });
+        const synced = initialCheck
+          ? await initialCheck()
+          : await source.syncSessionUsage({ rebuild: false, query });
         if (cancelled) return;
-        if (synced.report) {
-          setReport(synced.report);
-        }
+        const current = initialCheck || !synced?.report
+          ? await source.querySessionUsage(query)
+          : synced.report;
+        if (cancelled) return;
+        setReport(current);
+        onReport?.(current);
+        setSummaryError(synced?.errors[0] ?? '');
         setLoadState('ready');
-      } catch {
+      } catch (cause) {
         if (cancelled) return;
+        setSummaryError(String(cause));
         // 列表页只展示已有汇总，扫描失败不挡会话列表。
         setLoadState(trusted ? 'ready' : 'failed');
       }
@@ -285,7 +314,7 @@ export function CodexSessionUsageSummary({
     return () => {
       cancelled = true;
     };
-  }, [query]);
+  }, [query, initialCheck, source, onReport]);
 
   const trusted = hasTrustedSessionUsageCache(report);
   const status = resolveSessionUsageSummaryStatus(loadState, trusted);
@@ -370,17 +399,23 @@ export function CodexSessionUsageSummary({
           <span>{t('codex.sessionUsage.summary.detail', '详情')}</span>
         </button>
       </div>
+      {summaryError && <div role="alert" className="message-bar error">{summaryError}</div>}
     </div>
   );
 }
 
 export function CodexSessionUsagePanel({
+  initialCheck,
   onBack,
   sessionNames,
+  source = codexInstanceService,
 }: {
+  initialCheck?: InitialUsageCheck;
   onBack?: () => void;
   sessionNames?: ReadonlyMap<string, string>;
+  source?: SessionUsageSource;
 } = {}) {
+  const local = source === codexInstanceService;
   const { t, i18n } = useTranslation();
   const lang = i18n.resolvedLanguage || i18n.language || 'zh-CN';
   const isZh = lang.toLowerCase().startsWith('zh');
@@ -389,7 +424,7 @@ export function CodexSessionUsagePanel({
   const [model, setModel] = useState('');
   const [project, setProject] = useState<string>();
   const [session, setSession] = useState<{ id: string; name: string }>();
-  const [tab, setTab] = useState<UsageTab>('requests');
+  const [tab, setTab] = useState<UsageTab>(local ? 'requests' : 'model');
   const [sort, setSort] = useState<UsageSort>('totalTokens');
   const [snapshot, setSnapshot] = useState<{
     scope: CodexSessionUsageQuery;
@@ -406,11 +441,13 @@ export function CodexSessionUsagePanel({
 
   const query = useMemo<CodexSessionUsageQuery>(() => ({
     ...buildUsageQuery(range, instanceId),
-    model: model || undefined,
-    projectKey: project,
-    sessionId: session?.id,
-    includeProjects: true,
-  }), [instanceId, model, project, range, session?.id]);
+    ...(local ? {
+      model: model || undefined,
+      projectKey: project,
+      sessionId: session?.id,
+      includeProjects: true,
+    } : {}),
+  }), [instanceId, local, model, project, range, session?.id]);
   const latestQuery = useRef(query);
   const latestReadQuery = useRef(query);
 
@@ -423,7 +460,7 @@ export function CodexSessionUsagePanel({
     setLoading(true);
     setReadError('');
     try {
-      const nextReport = await codexInstanceService.querySessionUsage(nextQuery);
+      const nextReport = await source.querySessionUsage(nextQuery);
       if (version === readVersion.current) {
         setSnapshot({ scope, report: nextReport });
       }
@@ -441,9 +478,9 @@ export function CodexSessionUsagePanel({
         setLoading(false);
       }
     }
-  }, [t]);
+  }, [source, t]);
 
-  const runSync = useCallback(async (rebuild: boolean) => {
+  const runSync = useCallback(async (rebuild: boolean, check?: InitialUsageCheck) => {
     if (!mounted.current || scanInProgress.current) return;
     scanInProgress.current = true;
     const initialQuery = latestQuery.current;
@@ -452,14 +489,13 @@ export function CodexSessionUsagePanel({
     setRebuilding(rebuild);
     setScanError('');
     try {
-      const result = await codexInstanceService.syncSessionUsage({
-        rebuild,
-        query: syncQuery,
-      });
-      if (!mounted.current) return;
+      const result = check
+        ? await check()
+        : await source.syncSessionUsage({ rebuild, query: syncQuery });
+      if (!mounted.current || !result) return;
       setScanError(result.errors[0] ?? '');
       const sameQuery = initialQuery === latestQuery.current;
-      if (result.report && sameQuery) {
+      if (result.report && sameQuery && !check) {
         // An older cache read may still be in flight.
         ++readVersion.current;
         latestReadQuery.current = syncQuery;
@@ -491,7 +527,7 @@ export function CodexSessionUsagePanel({
         setRebuilding(false);
       }
     }
-  }, [instanceId, loadCached, range, t]);
+  }, [instanceId, loadCached, range, source, t]);
 
   useEffect(() => {
     latestQuery.current = query;
@@ -501,13 +537,14 @@ export function CodexSessionUsagePanel({
 
   useEffect(() => {
     mounted.current = true;
-    void runSync(false);
+    void runSync(false, initialCheck);
     return () => { mounted.current = false; };
     // 仅在首次进入面板时增量扫描，切换筛选只读缓存。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
+    if (!local) return;
     let active = true;
     const subscription = listen('codex-session-usage-projects-updated', () => {
       if (active) void loadCached(latestQuery.current, latestReadQuery.current);
@@ -517,7 +554,7 @@ export function CodexSessionUsagePanel({
       active = false;
       void subscription.then((unlisten) => unlisten(), () => {});
     };
-  }, [loadCached]);
+  }, [loadCached, local]);
 
   const handleRebuild = useCallback(async () => {
     const confirmed = await confirmDialog(
@@ -741,7 +778,7 @@ export function CodexSessionUsagePanel({
       <div className="codex-session-usage__intro">
         <div>
           <h3>{t('codex.sessionUsage.title', '会话用量')}</h3>
-          <p>{t('codex.sessionUsage.desc', '从本机 Codex 会话日志汇总真实 Token 用量，不依赖官方配额或 API 服务请求日志。')}</p>
+          <p>{local ? t('codex.sessionUsage.desc', '从本机 Codex 会话日志汇总真实 Token 用量，不依赖官方配额或 API 服务请求日志。') : t('codex.sessionUsage.hint')}</p>
         </div>
         {onBack ? (
           <button
@@ -780,21 +817,23 @@ export function CodexSessionUsagePanel({
             menuMaxHeight={260}
           />
         </label>
-        <div className="codex-session-usage__field">
-          <span>{t('codex.sessionUsage.tables.modelName')}</span>
-          <SingleSelectDropdown variant="compact" value={model} options={modelOptions} onChange={setModel}
-            ariaLabel={t('codex.sessionUsage.tables.modelName')}
-            search={{ label: t('common.search'), emptyLabel: t(`${ANALYSIS}.noResults`) }}
-          />
-        </div>
-        <div className="codex-session-usage__field">
-          <span>{t(`${ANALYSIS}.project`)}</span>
-          <SingleSelectDropdown variant="compact" value={project === undefined ? '' : `project:${project}`}
-            options={projectOptions} onChange={(value) => setProject(value ? value.slice('project:'.length) : undefined)}
-            ariaLabel={t(`${ANALYSIS}.project`)}
-            search={{ label: t('common.search'), emptyLabel: t(`${ANALYSIS}.noResults`) }}
-          />
-        </div>
+        {local && <>
+          <div className="codex-session-usage__field">
+            <span>{t('codex.sessionUsage.tables.modelName')}</span>
+            <SingleSelectDropdown variant="compact" value={model} options={modelOptions} onChange={setModel}
+              ariaLabel={t('codex.sessionUsage.tables.modelName')}
+              search={{ label: t('common.search'), emptyLabel: t(`${ANALYSIS}.noResults`) }}
+            />
+          </div>
+          <div className="codex-session-usage__field">
+            <span>{t(`${ANALYSIS}.project`)}</span>
+            <SingleSelectDropdown variant="compact" value={project === undefined ? '' : `project:${project}`}
+              options={projectOptions} onChange={(value) => setProject(value ? value.slice('project:'.length) : undefined)}
+              ariaLabel={t(`${ANALYSIS}.project`)}
+              search={{ label: t('common.search'), emptyLabel: t(`${ANALYSIS}.noResults`) }}
+            />
+          </div>
+        </>}
         <div className="codex-session-usage__actions">
           <button
             type="button"
@@ -837,9 +876,9 @@ export function CodexSessionUsagePanel({
         ) : null}
         {(report?.deferredFiles ?? 0) > 0 ? (
           <span>
-            {t('codex.sessionUsage.status.deferred', {
+            {t('codex.sessionUsage.status.unprocessed', {
               count: report?.deferredFiles ?? 0,
-              defaultValue: '{{count}} 个分叉会话待父会话就绪',
+              defaultValue: '{{count}} 个会话文件暂未计入统计',
             })}
           </span>
         ) : null}
@@ -863,9 +902,9 @@ export function CodexSessionUsagePanel({
         </button>
       )}
 
-      <section className="codex-session-usage__overview" aria-label={t(`${ANALYSIS}.localUsage`)} aria-busy={loading}>
+      <section className="codex-session-usage__overview" aria-label={t(local ? `${ANALYSIS}.localUsage` : 'codex.sessionUsage.title')} aria-busy={loading}>
         <div className="codex-session-usage__overview-header">
-          <h4>{t(`${ANALYSIS}.localUsage`)}</h4>
+          <h4>{t(local ? `${ANALYSIS}.localUsage` : 'codex.sessionUsage.title')}</h4>
           <span>{t(`${ANALYSIS}.selectedScope`)}</span>
         </div>
         <dl className="codex-session-usage__metrics">
@@ -917,7 +956,7 @@ export function CodexSessionUsagePanel({
         ) : null}
       </section>
 
-      <CodexProfileUsageTotal lang={lang} />
+      {local && <CodexProfileUsageTotal lang={lang} />}
 
       {report && hasData && (
         <CodexUsageTrend
@@ -936,7 +975,7 @@ export function CodexSessionUsagePanel({
       <section className="codex-session-usage__analysis" aria-busy={loading}>
         <div className="codex-session-usage__analysis-header">
           <div className="codex-session-usage__tabs" role="group" aria-label={t('codex.sessionUsage.title')}>
-            {(['requests', 'model', 'instance', 'project'] as const).map((item) => (
+            {(local ? ['requests', 'model', 'instance', 'project'] as const : ['model', 'instance'] as const).map((item) => (
               <button key={item} type="button" className="btn codex-session-usage__tab"
                 aria-pressed={tab === item} onClick={() => setTab(item)}>
                 {t(item === 'model' ? 'codex.sessionUsage.tables.modelName'
@@ -968,7 +1007,7 @@ export function CodexSessionUsagePanel({
             emptyLabel={t(loading ? 'common.loading' : `${ANALYSIS}.noResults`)}
             showEstimatedCost
             lang={lang}
-            onSelect={selectBreakdown}
+            onSelect={local ? selectBreakdown : undefined}
           />
         )}
       </section>

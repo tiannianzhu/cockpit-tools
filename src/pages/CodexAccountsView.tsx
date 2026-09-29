@@ -157,6 +157,7 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
     window.addEventListener('codex:open-builtin-page', openPage);
     return () => window.removeEventListener('codex:open-builtin-page', openPage);
   }, [pageRegistry, setActiveTab]);
+  const [sessionHost, setSessionHost] = useState("local");
   useEffect(() => {
     const openHosts = () => {
       if (takePendingCodexHostsRequest()) setActiveTab("hosts");
@@ -951,6 +952,7 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
           {...props}
           onOpenSessionUsage={() => {
             setSessionUsageRequested(true);
+            setSessionHost("local");
             setActiveTab("sessions");
           }}
         />
@@ -1074,10 +1076,13 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
         />
       )}
 
-      {activeTab === "hosts" && <CodexSshServersPanel />}
-      {activeTab === "sessions" && (
-        <CodexSessionManager initialView={sessionUsageRequested ? "usage" : "list"} />
-      )}
+      {activeTab === "hosts" && <CodexSshServersPanel onOpenSessions={(serverId) => {
+        setSessionHost(serverId);
+        setActiveTab("sessions");
+      }} />}
+      {activeTab === "sessions" && <CodexSessionManager host={sessionHost}
+        onHostChange={setSessionHost} onManageHosts={() => setActiveTab("hosts")}
+        initialView={sessionUsageRequested ? "usage" : "list"} />}
 
       {apiKeyEditorRead.status !== 'ready' && <AccountFormReadDialog title={t('common.apiKeyAccount')}
         status={apiKeyEditorRead.status} error={apiKeyEditorReadError} onRetry={apiKeyEditorRead.retry} onClose={closeApiKeyCredentialsModal} />}
