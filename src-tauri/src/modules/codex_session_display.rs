@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 
-const STATE_DB_FILE: &str = "state_5.sqlite";
+use super::codex_session_index;
+
 const SQLITE_DIR_NAME: &str = "sqlite";
 const LOCAL_THREAD_CATALOG_TABLE: &str = "local_thread_catalog";
 const LOCAL_CATALOG_HOST_ID: &str = "local";
@@ -41,7 +42,7 @@ impl SessionDisplayContext {
     /// 读取实例目录下的官方会话展示信息；任何读取失败都按“没有额外信息”处理。
     pub(crate) fn load(data_dir: &Path) -> Self {
         let mut context = Self::default();
-        for path in state_db_candidates(data_dir) {
+        if let Ok(Some(path)) = codex_session_index::index_path(data_dir) {
             context.read_state_db(&path);
         }
         for path in local_catalog_candidates(data_dir) {
@@ -253,15 +254,6 @@ fn open_read_only(path: &Path) -> Option<Connection> {
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     let _ = connection.busy_timeout(SQLITE_BUSY_TIMEOUT);
     Some(connection)
-}
-
-fn state_db_candidates(data_dir: &Path) -> Vec<PathBuf> {
-    let mut candidates = vec![
-        data_dir.join(SQLITE_DIR_NAME).join(STATE_DB_FILE),
-        data_dir.join(STATE_DB_FILE),
-    ];
-    candidates.dedup();
-    candidates
 }
 
 fn local_catalog_candidates(data_dir: &Path) -> Vec<PathBuf> {

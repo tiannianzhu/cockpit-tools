@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useSshServerStore } from '../../stores/useSshServerStore';
+import { useRemoteEnvironmentStore } from '../../stores/useRemoteEnvironmentStore';
 import { restartableUpload, sshRefreshMessageKey, sshSyncClass, sshSyncSucceeded } from '../../utils/sshSyncStatus';
 import type {
   SshAuthConfig,
@@ -39,7 +40,7 @@ interface FormState {
 const emptyForm: FormState = {
   name: '',
   host: '',
-  port: '22',
+  port: '',
   username: '',
   codexHome: '~/.codex',
   authKind: 'agent',
@@ -53,7 +54,7 @@ function formFromServer(server: SshServer): FormState {
     id: server.id,
     name: server.name,
     host: server.host,
-    port: String(server.port || 22),
+    port: server.port ? String(server.port) : '',
     username: server.username,
     codexHome: server.codex_home || '~/.codex',
     authKind: server.auth.kind,
@@ -72,7 +73,7 @@ function draftFromForm(form: FormState): SshServerDraft {
     id: form.id,
     name: form.name.trim(),
     host: form.host.trim(),
-    port: Number.parseInt(form.port, 10) || 22,
+    port: Number(form.port),
     username: form.username.trim(),
     codex_home: form.codexHome.trim() || '~/.codex',
     auth,
@@ -107,6 +108,9 @@ export function CodexSshServersPanel({ embedded = false }: CodexSshServersPanelP
     syncNow,
     applySyncResult,
   } = useSshServerStore();
+  const hostListId = useId();
+  const sshConfigHosts = useRemoteEnvironmentStore((s) => s.sshConfigHosts);
+  const fetchSshConfigHosts = useRemoteEnvironmentStore((s) => s.fetchSshConfigHosts);
   const [form, setForm] = useState<FormState>(emptyForm);
   const [saving, setSaving] = useState(false);
   const [busyServerId, setBusyServerId] = useState<string | null>(null);
@@ -124,7 +128,8 @@ export function CodexSshServersPanel({ embedded = false }: CodexSshServersPanelP
 
   useEffect(() => {
     void fetchServers();
-  }, [fetchServers]);
+    void fetchSshConfigHosts().catch(() => {});
+  }, [fetchServers, fetchSshConfigHosts]);
 
   useEffect(() => {
     let disposed = false;
@@ -310,10 +315,14 @@ export function CodexSshServersPanel({ embedded = false }: CodexSshServersPanelP
                 <input
                   className="form-input"
                   value={form.host}
+                  list={hostListId}
                   onChange={(event) => setForm({ ...form, host: event.target.value })}
                   placeholder="192.168.1.10"
                   required
                 />
+                <datalist id={hostListId}>
+                  {sshConfigHosts.map(({ alias }) => <option key={alias} value={alias} />)}
+                </datalist>
               </label>
               <label className="codex-ssh-panel__field">
                 <span>{t('codex.ssh.port', '端口')}</span>
@@ -322,7 +331,8 @@ export function CodexSshServersPanel({ embedded = false }: CodexSshServersPanelP
                   inputMode="numeric"
                   value={form.port}
                   onChange={(event) => setForm({ ...form, port: event.target.value })}
-                  required
+                  pattern="[0-9]*"
+                  placeholder="SSH config"
                 />
               </label>
             </div>
@@ -336,8 +346,7 @@ export function CodexSshServersPanel({ embedded = false }: CodexSshServersPanelP
                   onChange={(event) =>
                     setForm({ ...form, username: event.target.value })
                   }
-                  placeholder="ubuntu"
-                  required
+                  placeholder="SSH config"
                 />
               </label>
               <label className="codex-ssh-panel__field">
@@ -540,7 +549,7 @@ export function CodexSshServersPanel({ embedded = false }: CodexSshServersPanelP
                         </div>
                         <div className="codex-ssh-panel__item-meta">
                           <code>
-                            {server.username}@{server.host}:{server.port}
+                            {server.username && `${server.username}@`}{server.host}{server.port ? `:${server.port}` : ''}
                           </code>
                           <span className="codex-ssh-panel__dot">·</span>
                           <span>{server.codex_home}</span>

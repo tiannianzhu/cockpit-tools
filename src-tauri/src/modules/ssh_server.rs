@@ -9,6 +9,8 @@ use std::time::Duration;
 use tokio::process::Command;
 use uuid::Uuid;
 
+#[path = "ssh_server_sessions.rs"]
+pub(crate) mod sessions;
 #[path = "ssh_server_store.rs"]
 mod store;
 #[path = "ssh_server_batch.rs"]
@@ -171,7 +173,7 @@ fn validate_server(server: &SshServer) -> Result<(), String> {
         ("username", server.username.as_str()),
         ("codex_home", server.codex_home.as_str()),
     ] {
-        if value.trim().is_empty() {
+        if value.trim().is_empty() && label != "username" {
             return Err(format!("SSH server {} is required", label));
         }
         if contains_control_separator(value) {
@@ -181,8 +183,12 @@ fn validate_server(server: &SshServer) -> Result<(), String> {
             ));
         }
     }
-    if server.port == 0 {
-        return Err("SSH server port must be between 1 and 65535".to_string());
+    if server.host.starts_with('-')
+        || server.host.chars().any(char::is_whitespace)
+        || server.username.starts_with('-')
+        || server.username.chars().any(char::is_whitespace)
+    {
+        return Err("SSH host and username contain unsupported characters".to_string());
     }
     match &server.auth {
         SshAuthConfig::Agent => {}
@@ -214,9 +220,6 @@ fn normalize_server(
     server.codex_home = normalize_text(&server.codex_home);
     if server.codex_home.is_empty() {
         server.codex_home = default_codex_home();
-    }
-    if server.port == 0 {
-        server.port = 22;
     }
     if server.created_at <= 0 {
         server.created_at = existing.map(|item| item.created_at).unwrap_or(now);
@@ -272,8 +275,6 @@ pub fn set_server_selected(server_id: &str, selected: bool) -> Result<SshServerL
 fn build_ssh_args(server: &SshServer, connect_timeout_secs: u64) -> Vec<String> {
     let connect_timeout = connect_timeout_secs.clamp(3, 30);
     let mut args = vec![
-        "-p".to_string(),
-        server.port.to_string(),
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
@@ -285,6 +286,9 @@ fn build_ssh_args(server: &SshServer, connect_timeout_secs: u64) -> Vec<String> 
         "-o".to_string(),
         "ServerAliveCountMax=2".to_string(),
     ];
+    if server.port != 0 {
+        args.extend(["-p".to_string(), server.port.to_string()]);
+    }
     if let SshAuthConfig::PrivateKeyFile { path } = &server.auth {
         // 与手动 `ssh -o IdentitiesOnly=yes -i key` 对齐：只用指定私钥，不试 agent 其它身份
         args.push("-o".to_string());
@@ -292,8 +296,12 @@ fn build_ssh_args(server: &SshServer, connect_timeout_secs: u64) -> Vec<String> 
         args.push("-i".to_string());
         args.push(path.clone());
     }
-    args.push("--".into());
-    args.push(format!("{}@{}", server.username, server.host));
+    args.push("--".to_string());
+    args.push(if server.username.is_empty() {
+        server.host.clone()
+    } else {
+        format!("{}@{}", server.username, server.host)
+    });
     args
 }
 

@@ -4851,13 +4851,17 @@
         "trashSummaryRunningHint": "Instâncias em execução podem precisar de atualização ou reinício para exibir a mudança",
         "trashSummaryFallbackHint": "A exclusão oficial não foi concluída em {{count}} instâncias; os arquivos foram removidos diretamente e o Codex sincronizará após reiniciar",
         "trashSummaryRebuildFailedHint": "A reconstrução do índice oficial da barra lateral não foi concluída em {{count}} instâncias; o Codex recarregará após reiniciar",
-        "trashSummaryEmpty": "As conversas selecionadas não existem no conjunto atual de instâncias, nada a fazer"
+        "trashSummaryEmpty": "As conversas selecionadas não existem no conjunto atual de instâncias, nada a fazer",
+        "trashPartial": "{{count}} conversas (incluindo subagentes) foram movidas para a lixeira; revise os seguintes itens incompletos:",
+        "trashSkipped": "{{count}} conversas principais não foram excluídas; os outros itens foram processados:"
       },
       "groupCount": "{{count}} sessões",
       "updatedAt": "Atualizado",
       "labels": {
         "sessionId": "ID da sessão",
-        "tokenUsage": "Uso de tokens"
+        "tokenUsage": "Uso de tokens",
+        "sessionCostHint": "Estimativa em USD com base nos preços registrados do modelo e do nível de serviço, incluindo entrada em cache e tarifas de contexto longo. Níveis históricos ausentes usam estimativas Standard. Somente esta sessão; agentes filhos são separados. Não é a cobrança real da assinatura ou do provedor.",
+        "sessionCostUnavailable": "Custo indisponível"
       },
       "locationRunning": " (em execução)",
       "untitled": "Sessão sem título",
@@ -5019,7 +5023,8 @@
           "importRead": "Lendo pacote de sessões...",
           "importWrite": "Gravando instância de destino...",
           "importRebuild": "Atualizando índice oficial de sessões...",
-          "done": "Tarefa concluída"
+          "done": "Tarefa concluída",
+          "exportDownload": "Lendo arquivos de conversas..."
         }
       },
       "exportModal": {
@@ -5073,6 +5078,20 @@
         "hint": "Esta sessão existe em várias instâncias. Escolha de qual instância abrir o local do arquivo:",
         "rolloutHint": "Esta sessão existe em várias instâncias. Escolha de qual instância abrir o arquivo da sessão:",
         "running": "Em execução"
+      },
+      "archive": {
+        "active": "Desarquivado",
+        "all": "Todos os estados de arquivamento",
+        "archived": "Arquivado",
+        "label": "Status do arquivamento"
+      },
+      "childAgents": "Subagentes ({{count}})",
+      "selectConversation": "Selecionar conversa: {{title}}",
+      "shared": {
+        "emptied": "Lixeira esvaziada",
+        "purged": "Backups de {{count}} conversas e seus subagentes excluídos permanentemente",
+        "restored": "{{count}} conversas e seus subagentes restaurados",
+        "trashed": "{{count}} conversas e seus subagentes movidos para a lixeira"
       }
     },
     "sessionUsage": {
@@ -5134,7 +5153,8 @@
         "ready": "{{files}} arquivos, {{requests}} requisições",
         "lastSynced": "Última sync {{time}}",
         "deferred": "{{count}} forks aguardando o pai",
-        "errors": "{{count}} arquivos falharam"
+        "errors": "{{count}} arquivos falharam",
+        "unprocessed": "Ainda não foi possível contabilizar {{count}} arquivos de sessão"
       },
       "cards": {
         "input": "Tokens de entrada",
@@ -7662,7 +7682,14 @@
       "legacyReasonCheck": "Verificação em segundo plano"
     },
     "standaloneSwitchRequiresDesktop": "Abra o aplicativo de desktop Cockpit Tools para aplicar as configurações de instância desta conta.",
-    "standaloneProfileMismatch": "O terminal e o aplicativo usam pastas padrão diferentes do Codex. Troque a conta na instância desejada."
+    "standaloneProfileMismatch": "O terminal e o aplicativo usam pastas padrão diferentes do Codex. Troque a conta na instância desejada.",
+    "remoteSessions": {
+      "chooseHost": "O host selecionado está indisponível. Escolha outro host.",
+      "host": "Host da sessão",
+      "local": "Este computador",
+      "manageHosts": "Gerenciar hosts",
+      "unavailable": "Host removido ou indisponível"
+    }
   },
   "githubCopilot": {
     "title": "Gerenciamento de contas do GitHub Copilot",

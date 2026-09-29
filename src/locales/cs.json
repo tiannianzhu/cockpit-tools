@@ -4851,13 +4851,17 @@
         "trashSummaryRunningHint": "Spuštěné instance mohou vyžadovat obnovení nebo restart, aby se změna zobrazila",
         "trashSummaryFallbackHint": "Oficiální smazání se nedokončilo u {{count}} instancí; soubory byly odstraněny přímo a Codex se synchronizuje po restartu",
         "trashSummaryRebuildFailedHint": "Přegenerování oficiálního indexu postranního panelu se nedokončilo u {{count}} instancí; Codex jej po restartu načte znovu",
-        "trashSummaryEmpty": "Vybrané konverzace v aktuální sadě instancí neexistují, není co dělat"
+        "trashSummaryEmpty": "Vybrané konverzace v aktuální sadě instancí neexistují, není co dělat",
+        "trashPartial": "Do koše bylo přesunuto {{count}} konverzací (včetně podagentů); zkontrolujte následující nedokončené položky:",
+        "trashSkipped": "{{count}} hlavních konverzací nebylo odstraněno; ostatní položky byly zpracovány:"
       },
       "groupCount": "{{count}} relací",
       "updatedAt": "Aktualizováno",
       "labels": {
         "sessionId": "ID relace",
-        "tokenUsage": "Využití tokenů"
+        "tokenUsage": "Využití tokenů",
+        "sessionCostHint": "Odhad v USD podle cen modelů a zaznamenaných úrovní služby, včetně cachovaného vstupu a dlouhého kontextu. Chybějící historické úrovně se odhadují jako Standard. Jen tato relace; subagenti jsou samostatní. Nejde o skutečnou fakturu za předplatné ani od poskytovatele.",
+        "sessionCostUnavailable": "Cena není dostupná"
       },
       "locationRunning": " (spuštěno)",
       "untitled": "Nepojmenovaná relace",
@@ -5019,7 +5023,8 @@
           "importRead": "Čtení balíčku relací...",
           "importWrite": "Zápis cílové instance...",
           "importRebuild": "Obnova oficiálního indexu relací...",
-          "done": "Úloha dokončena"
+          "done": "Úloha dokončena",
+          "exportDownload": "Načítání souborů konverzací..."
         }
       },
       "exportModal": {
@@ -5073,6 +5078,20 @@
         "hint": "Tato relace je na více instancích. Vyberte instanci, ve které otevřít umístění souboru:",
         "rolloutHint": "Tato relace je na více instancích. Vyberte instanci, ve které otevřít soubor relace:",
         "running": "Běží"
+      },
+      "archive": {
+        "active": "Nearchivované",
+        "all": "Všechny stavy archivace",
+        "archived": "Archivované",
+        "label": "Stav archivace"
+      },
+      "childAgents": "Subagenti ({{count}})",
+      "selectConversation": "Vybrat konverzaci: {{title}}",
+      "shared": {
+        "emptied": "Koš byl vyprázdněn",
+        "purged": "Zálohy {{count}} konverzací a jejich subagentů byly trvale smazány",
+        "restored": "Obnoveno konverzací: {{count}} včetně jejich subagentů",
+        "trashed": "Do koše přesunuto konverzací: {{count}} včetně jejich subagentů"
       }
     },
     "sessionUsage": {
@@ -5134,7 +5153,8 @@
         "ready": "{{files}} souborů, {{requests}} požadavků",
         "lastSynced": "Poslední sync {{time}}",
         "deferred": "{{count}} forky čekají na rodiče",
-        "errors": "{{count}} souborů nelze číst"
+        "errors": "{{count}} souborů nelze číst",
+        "unprocessed": "Zatím nelze započítat soubory relací: {{count}}"
       },
       "cards": {
         "input": "Vstupní tokeny",
@@ -7662,7 +7682,14 @@
       "legacyReasonCheck": "Kontrola na pozadí"
     },
     "standaloneSwitchRequiresDesktop": "Pro použití nastavení instance tohoto účtu otevřete desktopovou aplikaci Cockpit Tools.",
-    "standaloneProfileMismatch": "Terminál a desktopová aplikace používají různé výchozí složky Codexu. Přepněte účet v požadované instanci."
+    "standaloneProfileMismatch": "Terminál a desktopová aplikace používají různé výchozí složky Codexu. Přepněte účet v požadované instanci.",
+    "remoteSessions": {
+      "chooseHost": "Vybraný hostitel není dostupný. Vyberte jiného.",
+      "host": "Hostitel relace",
+      "local": "Místní",
+      "manageHosts": "Spravovat hostitele",
+      "unavailable": "Hostitel byl odebrán nebo není dostupný"
+    }
   },
   "githubCopilot": {
     "title": "Správa účtů GitHub Copilot",

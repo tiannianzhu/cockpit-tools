@@ -620,7 +620,7 @@ struct CatalogThreadRecord {
     project_id: Option<String>,
 }
 
-fn table_columns(connection: &Connection, table: &str) -> Result<HashSet<String>, String> {
+pub(super) fn table_columns(connection: &Connection, table: &str) -> Result<HashSet<String>, String> {
     let escaped = table.replace('"', "\"\"");
     let mut statement = connection
         .prepare(&format!("PRAGMA table_info(\"{escaped}\")"))

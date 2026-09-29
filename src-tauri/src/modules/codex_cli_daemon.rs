@@ -16,6 +16,10 @@ pub(crate) use extensions::reload_extensions;
 #[cfg(unix)]
 const CONTROL_SOCKET: &str = "app-server-control/app-server-control.sock";
 
+#[cfg(unix)]
+pub(crate) use extensions::connect_control_websocket;
+pub(crate) use extensions::{control_peer_home_matches, initialize_params};
+
 #[path = "codex_daemon_rpc.rs"]
 pub(crate) mod rpc;
 
@@ -41,10 +45,33 @@ pub(crate) enum RestartOutcome {
 }
 
 #[cfg(unix)]
+pub(crate) fn unix_control_socket_path(codex_home: &Path) -> PathBuf {
+    codex_home.join(CONTROL_SOCKET)
+}
+
+#[cfg(unix)]
+fn control_socket_path_needs_resolution(socket: &Path) -> bool {
+    std::os::unix::net::SocketAddr::from_pathname(socket).is_err()
+}
+
+#[cfg(unix)]
+pub(crate) fn connect_control_socket_blocking(
+    codex_home: &Path,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    let socket = unix_control_socket_path(codex_home);
+    let socket = if control_socket_path_needs_resolution(&socket) {
+        std::fs::canonicalize(socket)?
+    } else {
+        socket
+    };
+    std::os::unix::net::UnixStream::connect(socket)
+}
+
+#[cfg(unix)]
 async fn connect_control_socket(codex_home: &Path) -> std::io::Result<tokio::net::UnixStream> {
-    let socket = codex_home.join(CONTROL_SOCKET);
+    let socket = unix_control_socket_path(codex_home);
     // Long profile paths can point at a short runtime socket.
-    let socket = if std::os::unix::net::SocketAddr::from_pathname(&socket).is_err() {
+    let socket = if control_socket_path_needs_resolution(&socket) {
         tokio::fs::canonicalize(socket).await?
     } else {
         socket

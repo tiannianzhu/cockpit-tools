@@ -4851,13 +4851,17 @@
         "trashSummaryRunningHint": "Las instancias en ejecución pueden necesitar actualizarse o reiniciarse para mostrarlo",
         "trashSummaryFallbackHint": "La eliminación oficial no terminó en {{count}} instancias; los archivos se eliminaron directamente y Codex se sincronizará tras reiniciar",
         "trashSummaryRebuildFailedHint": "La reconstrucción del índice oficial de la barra lateral no terminó en {{count}} instancias; Codex lo recargará tras reiniciar",
-        "trashSummaryEmpty": "Las conversaciones seleccionadas no existen en el conjunto actual de instancias, no hay nada que hacer"
+        "trashSummaryEmpty": "Las conversaciones seleccionadas no existen en el conjunto actual de instancias, no hay nada que hacer",
+        "trashPartial": "Se movieron {{count}} conversaciones (incluidos subagentes) a la papelera; revisa los siguientes elementos incompletos:",
+        "trashSkipped": "No se eliminaron {{count}} conversaciones principales; se procesaron los demás elementos:"
       },
       "groupCount": "{{count}} sesiones",
       "updatedAt": "Actualizado",
       "labels": {
         "sessionId": "ID de sesión",
-        "tokenUsage": "Uso de tokens"
+        "tokenUsage": "Uso de tokens",
+        "sessionCostHint": "Estimación en USD según los precios registrados del modelo y del nivel de servicio, incluida la entrada en caché y el contexto largo. Los niveles históricos que falten se estiman como Standard. Solo esta sesión; los subagentes se cuentan aparte. No es la factura real de la suscripción o del proveedor.",
+        "sessionCostUnavailable": "Coste no disponible"
       },
       "locationRunning": " (en ejecución)",
       "untitled": "Sesión sin título",
@@ -5019,7 +5023,8 @@
           "importRead": "Leyendo paquete de sesiones...",
           "importWrite": "Escribiendo instancia destino...",
           "importRebuild": "Actualizando índice oficial de sesiones...",
-          "done": "Tarea completada"
+          "done": "Tarea completada",
+          "exportDownload": "Leyendo archivos de conversaciones..."
         }
       },
       "exportModal": {
@@ -5073,6 +5078,20 @@
         "hint": "Esta sesión existe en varias instancias. Elige de qué instancia abrir la ubicación del archivo:",
         "rolloutHint": "Esta sesión existe en varias instancias. Elige de qué instancia abrir el archivo de sesión:",
         "running": "En ejecución"
+      },
+      "archive": {
+        "active": "Sin archivar",
+        "all": "Todos los estados de archivo",
+        "archived": "Archivadas",
+        "label": "Estado de archivo"
+      },
+      "childAgents": "Subagentes ({{count}})",
+      "selectConversation": "Seleccionar conversación: {{title}}",
+      "shared": {
+        "emptied": "Papelera vaciada",
+        "purged": "Se eliminaron permanentemente las copias de seguridad de {{count}} conversaciones y sus subagentes",
+        "restored": "Se restauraron {{count}} conversaciones y sus subagentes",
+        "trashed": "Se movieron {{count}} conversaciones y sus subagentes a la papelera"
       }
     },
     "sessionUsage": {
@@ -5134,7 +5153,8 @@
         "ready": "{{files}} archivos, {{requests}} solicitudes",
         "lastSynced": "Última sync {{time}}",
         "deferred": "{{count}} forks esperando al padre",
-        "errors": "{{count}} archivos fallidos"
+        "errors": "{{count}} archivos fallidos",
+        "unprocessed": "Aún no se han podido contabilizar {{count}} archivos de sesión"
       },
       "cards": {
         "input": "Tokens de entrada",
@@ -7662,7 +7682,14 @@
       "legacyReasonCheck": "Comprobación en segundo plano"
     },
     "standaloneSwitchRequiresDesktop": "Abre la aplicación de escritorio de Cockpit Tools para aplicar la configuración de instancia de esta cuenta.",
-    "standaloneProfileMismatch": "El terminal y la aplicación usan carpetas predeterminadas de Codex distintas. Cambia de cuenta en la instancia deseada."
+    "standaloneProfileMismatch": "El terminal y la aplicación usan carpetas predeterminadas de Codex distintas. Cambia de cuenta en la instancia deseada.",
+    "remoteSessions": {
+      "chooseHost": "El host seleccionado no está disponible. Elige otro.",
+      "host": "Host de la sesión",
+      "local": "Este equipo",
+      "manageHosts": "Administrar hosts",
+      "unavailable": "Host eliminado o no disponible"
+    }
   },
   "githubCopilot": {
     "title": "Gestión de cuentas de GitHub Copilot",

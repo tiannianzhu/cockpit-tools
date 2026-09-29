@@ -4950,7 +4950,8 @@
       },
       "confirm": {
         "title": "移到垃圾桶",
-        "message": "會將所選會話從對應實例中移到垃圾桶，方便後續恢復；執行中的實例可能需要重新啟動後才會反映。確認繼續？",
+        "message": "確定將所選的 {{count}} 個主要對話移至垃圾桶嗎？之後可以還原。",
+        "includes": "一併處理 {{counts}}",
         "syncMessage": "將補齊所有執行個體中缺少的工作階段，並在目標執行個體已停止且歷程一致時追加新增內容，不覆寫既有位元組。歷程分叉或目標仍在執行時，既有工作階段的更新將被拒絕。寫入前會備份目標檔案。確定繼續？",
         "repairVisibilityMessage": "會校正官方 Codex state DB 中影響側邊欄顯示的工作階段記錄；寫入前會先備份將修改的 state DB。"
       },
@@ -4983,19 +4984,23 @@
         "trashSummaryRunningHint": "執行中的執行個體可能需要重新整理或重新啟動後才會顯示",
         "trashSummaryFallbackHint": "{{count}} 個執行個體的官方刪除未完成，已改以檔案方式移除，Codex 重新啟動後會同步",
         "trashSummaryRebuildFailedHint": "{{count}} 個執行個體的官方側邊欄索引重建未完成，重新啟動 Codex 後會重新載入",
-        "trashSummaryEmpty": "所選工作階段不存在於目前的執行個體集合中，無需處理"
+        "trashSummaryEmpty": "所選工作階段不存在於目前的執行個體集合中，無需處理",
+        "trashPartial": "已將 {{count}} 個對話（含側邊對話和子代理）移至垃圾桶。以下項目未完成或需要檢查：",
+        "trashSkipped": "以下 {{count}} 個主要對話未刪除，已繼續處理其他項目："
       },
       "groupCount": "{{count}} 條會話",
       "updatedAt": "最近更新",
       "labels": {
         "sessionId": "會話 ID",
+        "sessionCostHint": "按模型標準單價估算美元費用，包含快取輸入計價。僅本會話，不含子代理；不代表訂閱或服務商實際帳單。",
+        "sessionCostUnavailable": "費用未知",
         "tokenUsage": "Token 使用"
       },
       "locationRunning": "（執行中）",
       "untitled": "未命名會話",
       "restoreModal": {
         "title": "垃圾桶",
-        "hint": "垃圾桶中的工作階段可還原到原實例，也可永久刪除以釋放磁碟空間。",
+        "hint": "將主要對話還原到原實例或永久刪除時，其側邊對話和子代理也會一併處理。",
         "emptyTitle": "回收桶是空的",
         "emptyDesc": "移到回收桶的工作階段會顯示在這裡。",
         "restoreAction": "還原所選工作階段",
@@ -5008,11 +5013,11 @@
         "deleteOne": "永久刪除",
         "deleteSelected": "永久刪除所選",
         "pickDeleteOne": "請至少選擇一筆要永久刪除的工作階段",
-        "deleteOneConfirm": "確定要永久刪除此工作階段嗎？刪除後無法還原，預計釋放 {{size}}。",
-        "deleteSelectedConfirm": "確定要永久刪除所選 {{count}} 筆工作階段嗎？刪除後無法還原，預計釋放 {{size}}。",
+        "deleteOneConfirm": "確定要永久刪除此主要對話嗎？刪除後無法還原，預計釋放 {{size}}。",
+        "deleteSelectedConfirm": "確定要永久刪除所選 {{count}} 個主要對話嗎？刪除後無法還原，預計釋放 {{size}}。",
         "permanentDeleteTitle": "永久刪除",
         "permanentDeleteAction": "永久刪除",
-        "emptyTrashConfirm": "確定要清空垃圾桶嗎？其中 {{count}} 筆工作階段會被永久刪除且無法還原，預計釋放 {{size}}。"
+        "emptyTrashConfirm": "確定要清空垃圾桶嗎？其中 {{count}} 個主要對話會被永久刪除且無法還原，預計釋放 {{size}}。"
       },
       "targetModal": {
         "title": "複製到實例",
@@ -5151,7 +5156,8 @@
           "importRead": "正在讀取會話包...",
           "importWrite": "正在寫入目標實例...",
           "importRebuild": "正在重新整理官方會話索引...",
-          "done": "任務已完成"
+          "done": "任務已完成",
+          "exportDownload": "正在讀取對話檔案..."
         }
       },
       "exportModal": {
@@ -5198,6 +5204,7 @@
         "conversation": "對話",
         "external": "外部",
         "subagent": "子代理",
+        "attached": "側邊對話",
         "all": "全部類型"
       },
       "locationPicker": {
@@ -5205,6 +5212,21 @@
         "hint": "此工作階段存在於多個實例，請選擇要開啟檔案位置的實例：",
         "rolloutHint": "此工作階段存在於多個實例，請選擇要開啟工作階段檔案的實例：",
         "running": "執行中"
+      },
+      "archive": {
+        "active": "未封存",
+        "all": "所有封存狀態",
+        "archived": "已封存",
+        "label": "封存狀態"
+      },
+      "childAgents": "子代理（{{count}}）",
+      "sideChats": "側邊對話（{{count}}）",
+      "selectConversation": "選取對話：{{title}}",
+      "shared": {
+        "emptied": "已清空垃圾桶",
+        "purged": "已永久刪除 {{count}} 個主要對話及其側邊對話和子代理的備份",
+        "restored": "已還原 {{count}} 個主要對話及其側邊對話和子代理",
+        "trashed": "已將 {{count}} 個主要對話及其側邊對話和子代理移至垃圾桶"
       }
     },
     "sessionUsage": {
@@ -5264,9 +5286,10 @@
         "idle": "尚未掃描",
         "scanning": "正在掃描會話日誌…",
         "ready": "已掃描 {{files}} 個檔案，累計 {{requests}} 次請求",
-        "lastSynced": "上次同步 {{time}}",
+        "lastSynced": "上次檢查 {{time}}",
         "deferred": "{{count}} 個分叉會話待父會話就緒",
-        "errors": "{{count}} 個檔案解析失敗"
+        "errors": "{{count}} 個檔案解析失敗",
+        "unprocessed": "尚未能計算 {{count}} 個工作階段檔案"
       },
       "cards": {
         "input": "輸入 Tokens",
@@ -7662,7 +7685,14 @@
       "legacyReasonCheck": "背景檢查"
     },
     "standaloneSwitchRequiresDesktop": "這個帳號需要 Cockpit Tools 桌面版寫入執行個體設定，請先啟動桌面版。",
-    "standaloneProfileMismatch": "終端機與桌面版的預設 Codex 目錄不同，請在目標執行個體切換帳號。"
+    "standaloneProfileMismatch": "終端機與桌面版的預設 Codex 目錄不同，請在目標執行個體切換帳號。",
+    "remoteSessions": {
+      "chooseHost": "所選主機無法使用。請選擇其他主機。",
+      "host": "工作階段主機",
+      "local": "本機",
+      "manageHosts": "管理主機",
+      "unavailable": "主機已移除或無法使用"
+    }
   },
   "githubCopilot": {
     "title": "GitHub Copilot 帳號管理",

@@ -4851,13 +4851,17 @@
         "trashSummaryRunningHint": "Działające instancje mogą wymagać odświeżenia lub ponownego uruchomienia, aby zmiana była widoczna",
         "trashSummaryFallbackHint": "Oficjalne usuwanie nie zakończyło się dla {{count}} instancji; pliki usunięto bezpośrednio, a Codex zsynchronizuje się po ponownym uruchomieniu",
         "trashSummaryRebuildFailedHint": "Odbudowa oficjalnego indeksu panelu bocznego nie zakończyła się dla {{count}} instancji; Codex wczyta go ponownie po restarcie",
-        "trashSummaryEmpty": "Wybranych rozmów nie ma w bieżącym zestawie instancji, nie ma nic do zrobienia"
+        "trashSummaryEmpty": "Wybranych rozmów nie ma w bieżącym zestawie instancji, nie ma nic do zrobienia",
+        "trashPartial": "Przeniesiono {{count}} rozmów (w tym podagentów) do kosza; sprawdź następujące nieukończone elementy:",
+        "trashSkipped": "Nie usunięto {{count}} rozmów nadrzędnych; pozostałe elementy zostały przetworzone:"
       },
       "groupCount": "{{count}} sesji",
       "updatedAt": "Zaktualizowano",
       "labels": {
         "sessionId": "ID sesji",
-        "tokenUsage": "Zużycie tokenów"
+        "tokenUsage": "Zużycie tokenów",
+        "sessionCostHint": "Szacunkowa kwota w USD według zapisanych cen modelu i poziomu usługi, w tym buforowanego wejścia i stawek za długi kontekst. Dla brakujących historycznych poziomów użyto szacunków Standard. Dotyczy tylko tej sesji; agenci podrzędni są osobno. To nie jest rzeczywisty rachunek za subskrypcję ani od dostawcy.",
+        "sessionCostUnavailable": "Koszt niedostępny"
       },
       "locationRunning": " (uruchomiona)",
       "untitled": "Sesja bez tytułu",
@@ -5019,7 +5023,8 @@
           "importRead": "Odczytywanie pakietu sesji...",
           "importWrite": "Zapisywanie instancji docelowej...",
           "importRebuild": "Odświeżanie oficjalnego indeksu sesji...",
-          "done": "Zadanie ukończone"
+          "done": "Zadanie ukończone",
+          "exportDownload": "Odczytywanie plików rozmów..."
         }
       },
       "exportModal": {
@@ -5073,6 +5078,20 @@
         "hint": "Ta sesja jest na wielu instancjach. Wybierz instancję, w której otworzyć lokalizację pliku:",
         "rolloutHint": "Ta sesja jest na wielu instancjach. Wybierz instancję, w której otworzyć plik sesji:",
         "running": "Uruchomiona"
+      },
+      "archive": {
+        "active": "Niearchiwizowane",
+        "all": "Wszystkie stany archiwizacji",
+        "archived": "Zarchiwizowane",
+        "label": "Stan archiwizacji"
+      },
+      "childAgents": "Subagenci ({{count}})",
+      "selectConversation": "Wybierz rozmowę: {{title}}",
+      "shared": {
+        "emptied": "Opróżniono kosz",
+        "purged": "Trwale usunięto kopie zapasowe {{count}} rozmów i ich subagentów",
+        "restored": "Przywrócono {{count}} rozmów i ich subagentów",
+        "trashed": "Przeniesiono {{count}} rozmów i ich subagentów do kosza"
       }
     },
     "sessionUsage": {
@@ -5134,7 +5153,8 @@
         "ready": "{{files}} plików, {{requests}} żądań",
         "lastSynced": "Ostatnia sync {{time}}",
         "deferred": "{{count}} forki czekają na rodzica",
-        "errors": "{{count}} plików nieczytelnych"
+        "errors": "{{count}} plików nieczytelnych",
+        "unprocessed": "Nie można jeszcze zliczyć {{count}} plików sesji"
       },
       "cards": {
         "input": "Tokeny wejścia",
@@ -7662,7 +7682,14 @@
       "legacyReasonCheck": "Sprawdzenie w tle"
     },
     "standaloneSwitchRequiresDesktop": "Otwórz aplikację komputerową Cockpit Tools, aby zastosować ustawienia instancji dla tego konta.",
-    "standaloneProfileMismatch": "Terminal i aplikacja używają różnych domyślnych folderów Codex. Przełącz konto w docelowej instancji."
+    "standaloneProfileMismatch": "Terminal i aplikacja używają różnych domyślnych folderów Codex. Przełącz konto w docelowej instancji.",
+    "remoteSessions": {
+      "chooseHost": "Wybrany host jest niedostępny. Wybierz inny host.",
+      "host": "Host sesji",
+      "local": "Lokalne",
+      "manageHosts": "Zarządzaj hostami",
+      "unavailable": "Host usunięty lub niedostępny"
+    }
   },
   "githubCopilot": {
     "title": "Zarządzanie kontami GitHub Copilot",

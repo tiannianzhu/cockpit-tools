@@ -1,10 +1,17 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value as JsonValue};
+
+use crate::modules::codex_cli_daemon;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use tokio_tungstenite::tungstenite::{self, Message, WebSocket};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -27,182 +34,41 @@ pub fn rebuild_imported_thread_metadata(
     codex_home: &Path,
     mapped_threads: &[(String, String)],
 ) -> Result<(), String> {
-    let flow_started = Instant::now();
-    crate::modules::logger::log_info(&format!(
-        "[Codex Official AppServer] rebuild_thread_metadata flow started: codex_home={}",
-        codex_home.display()
-    ));
-    let sanitize_started = Instant::now();
-    crate::modules::codex_config_format::sanitize_codex_config_toml_file(
-        &codex_home.join("config.toml"),
-    )?;
-    crate::modules::logger::log_info(&format!(
-        "[Codex Official AppServer] sanitize config finished: codex_home={}, elapsed_ms={}, total_ms={}",
-        codex_home.display(),
-        sanitize_started.elapsed().as_millis(),
-        flow_started.elapsed().as_millis()
-    ));
-    let executable_started = Instant::now();
-    let executable = official_app_server_executable()?;
-    crate::modules::logger::log_info(&format!(
-        "[Codex Official AppServer] executable resolved: executable={}, elapsed_ms={}, total_ms={}",
-        executable.display(),
-        executable_started.elapsed().as_millis(),
-        flow_started.elapsed().as_millis()
-    ));
-    crate::modules::logger::log_info(&format!(
-        "[Codex Official AppServer] starting rebuild_thread_metadata: executable={}, codex_home={}",
-        executable.display(),
-        codex_home.display()
-    ));
-    let spawn_started = Instant::now();
-    let mut child = build_app_server_command(&executable, codex_home)
-        .spawn()
-        .map_err(|error| {
-            format!(
-                "启动官方 Codex app-server 失败 ({} / CODEX_HOME={}): {}",
-                executable.display(),
-                codex_home.display(),
-                error
-            )
+    let mut server = AppServerSession::start(codex_home)?;
+    request_thread_metadata_rebuild(|method, params| server.request(method, params))?;
+    if !mapped_threads.is_empty() {
+        assign_imported_threads_to_projects(mapped_threads, |method, params, deadline| {
+            server.request_until(method, params, deadline)
         })?;
-    crate::modules::logger::log_info(&format!(
-        "[Codex Official AppServer] child spawned: codex_home={}, pid={:?}, elapsed_ms={}, total_ms={}",
-        codex_home.display(),
-        child.id(),
-        spawn_started.elapsed().as_millis(),
-        flow_started.elapsed().as_millis()
-    ));
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or("无法读取官方 app-server stdout")?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or("无法读取官方 app-server stderr")?;
-    let mut stdin = child.stdin.take().ok_or("无法写入官方 app-server stdin")?;
-    let (sender, receiver) = mpsc::channel::<String>();
-    let reader = std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            let _ = sender.send(line);
-        }
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines().map_while(Result::ok) {
-            crate::modules::logger::log_warn(&format!(
-                "[Codex Official AppServer][stderr] {}",
-                line
-            ));
-        }
-    });
-
-    let result = (|| {
-        let initialize_started = Instant::now();
-        send_request(
-            &mut stdin,
-            json!({
-                "method": "initialize",
-                "id": 1,
-                "params": {
-                    "clientInfo": {
-                        "name": "cockpit-tools",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                    "capabilities": if mapped_threads.is_empty() {
-                        JsonValue::Null
-                    } else {
-                        json!({ "experimentalApi": true })
-                    },
-                },
-            }),
-        )?;
-        wait_for_response(&receiver, 1)?;
-        crate::modules::logger::log_info(&format!(
-            "[Codex Official AppServer] initialize finished: codex_home={}, elapsed_ms={}, total_ms={}",
-            codex_home.display(),
-            initialize_started.elapsed().as_millis(),
-            flow_started.elapsed().as_millis()
-        ));
-
-        let thread_list_started = Instant::now();
-        send_request(
-            &mut stdin,
-            json!({
-                "method": "thread/list",
-                "id": 2,
-                "params": {
-                    "cursor": null,
-                    "limit": 1,
-                    "sortKey": "updated_at",
-                    "sortDirection": "desc",
-                    "modelProviders": null,
-                    "sourceKinds": [],
-                    "archived": false,
-                },
-            }),
-        )?;
-        wait_for_response(&receiver, 2)?;
-        if !mapped_threads.is_empty() {
-            assign_imported_threads_to_projects(&mut stdin, &receiver, mapped_threads)?;
-        }
-        crate::modules::logger::log_info(&format!(
-            "[Codex Official AppServer] thread/list finished: codex_home={}, elapsed_ms={}, total_ms={}",
-            codex_home.display(),
-            thread_list_started.elapsed().as_millis(),
-            flow_started.elapsed().as_millis()
-        ));
-        Ok::<(), String>(())
-    })();
-
-    let finish_started = Instant::now();
-    finish_child(&mut child);
-    let _ = reader.join();
-    let _ = stderr_reader.join();
-    crate::modules::logger::log_info(&format!(
-        "[Codex Official AppServer] child finished: codex_home={}, elapsed_ms={}, total_ms={}",
-        codex_home.display(),
-        finish_started.elapsed().as_millis(),
-        flow_started.elapsed().as_millis()
-    ));
-    let result = result.and_then(|()| {
-        let normalized_count =
-            crate::modules::codex_session_visibility::normalize_official_thread_cwds(codex_home)?;
-        if normalized_count > 0 {
-            crate::modules::logger::log_info(&format!(
-                "[Codex Official AppServer] normalized {} Desktop thread cwd row(s): codex_home={}",
-                normalized_count,
-                codex_home.display()
-            ));
-        }
-        Ok(())
-    });
-    if let Err(error) = &result {
-        crate::modules::logger::log_warn(&format!(
-            "[Codex Official AppServer] rebuild_thread_metadata failed: codex_home={}, elapsed_ms={}, error={}",
-            codex_home.display(),
-            flow_started.elapsed().as_millis(),
-            error
-        ));
-    } else {
-        crate::modules::logger::log_info(&format!(
-            "[Codex Official AppServer] rebuild_thread_metadata completed: codex_home={}, elapsed_ms={}",
-            codex_home.display(),
-            flow_started.elapsed().as_millis()
-        ));
     }
-    result
+    drop(server);
+    crate::modules::codex_session_visibility::normalize_official_thread_cwds(codex_home)?;
+    Ok(())
+}
+
+fn request_thread_metadata_rebuild(
+    request: impl FnOnce(&str, JsonValue) -> Result<JsonValue, String>,
+) -> Result<(), String> {
+    // One official list request triggers rollout metadata repair before project assignment.
+    request(
+        "thread/list",
+        json!({
+            "cursor": null,
+            "limit": 1,
+            "sortKey": "updated_at",
+            "sortDirection": "desc",
+            "modelProviders": null,
+            "sourceKinds": [],
+            "archived": false,
+        }),
+    )?;
+    Ok(())
 }
 
 fn assign_imported_threads_to_projects(
-    stdin: &mut impl Write,
-    receiver: &mpsc::Receiver<String>,
     mapped_threads: &[(String, String)],
+    mut request: impl FnMut(&str, JsonValue, Instant) -> Result<JsonValue, AppServerWaitFailure>,
 ) -> Result<(), String> {
-    let mut request_id = 3;
     let mut cursor = JsonValue::Null;
     let mut projects = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -211,14 +77,11 @@ fn assign_imported_threads_to_projects(
         if Instant::now() >= deadline {
             return Err("更新项目归属超时，已导入的会话将保留".into());
         }
-        send_request(
-            stdin,
-            json!({
-                "method": "project/list", "id": request_id,
-                "params": { "cursor": cursor, "limit": 100 }
-            }),
-        )?;
-        let response = match wait_for_response_value_until(receiver, request_id, deadline) {
+        let result = match request(
+            "project/list",
+            json!({ "cursor": cursor, "limit": 100 }),
+            deadline,
+        ) {
             Ok(response) => response,
             Err(error) => {
                 let message = error.message();
@@ -230,9 +93,6 @@ fn assign_imported_threads_to_projects(
                 return Err(message.to_string());
             }
         };
-        let result = response
-            .get("result")
-            .ok_or("project/list 响应缺少 result")?;
         projects.extend(
             result
                 .get("data")
@@ -241,7 +101,6 @@ fn assign_imported_threads_to_projects(
                 .iter()
                 .cloned(),
         );
-        request_id += 1;
         cursor = result.get("nextCursor").cloned().unwrap_or(JsonValue::Null);
         if cursor.is_null() {
             break;
@@ -270,20 +129,16 @@ fn assign_imported_threads_to_projects(
                     continue;
                 }
             };
-        send_request(
-            stdin,
-            json!({
-                "method": "thread/metadata/update", "id": request_id,
-                "params": { "threadId": thread_id, "projectId": project_id }
-            }),
-        )?;
-        if let Err(error) = wait_for_response_value_until(receiver, request_id, deadline) {
+        if let Err(error) = request(
+            "thread/metadata/update",
+            json!({ "threadId": thread_id, "projectId": project_id }),
+            deadline,
+        ) {
             if error.is_timeout() {
                 return Err(error.message().to_string());
             }
             warnings.push(error.message().to_string());
         }
-        request_id += 1;
     }
     warnings.sort();
     warnings.dedup();
@@ -294,135 +149,123 @@ fn assign_imported_threads_to_projects(
     }
 }
 
-/// 通过官方 app-server 的 `thread/delete` 删除会话线程（与官方客户端一致），
-/// 返回成功删除的条数。官方删除会同时清理 state DB、会话目录与 rollout 文件，
-/// 因此客户端不需要重启或重新扫描即可同步。
-///
-/// A rejected or unconfirmed deletion returns its official error. Callers must
-/// preserve remaining history and never bypass fork dependency checks.
-pub fn delete_threads(codex_home: &Path, session_ids: &[String]) -> Result<usize, String> {
-    let unique_session_ids = dedupe_session_ids(session_ids);
-    if unique_session_ids.is_empty() {
-        return Ok(0);
-    }
+pub(crate) fn read_thread(codex_home: &Path, id: &str) -> Result<JsonValue, String> {
+    let mut server = AppServerSession::start(codex_home)?;
+    read_thread_from(&mut server, id)
+}
 
-    let flow_started = Instant::now();
-    crate::modules::logger::log_info(&format!(
-        "[Codex Official AppServer] delete_threads flow started: codex_home={}, requested={}",
-        codex_home.display(),
-        unique_session_ids.len()
-    ));
-    if let Err(error) = crate::modules::codex_config_format::sanitize_codex_config_toml_file(
-        &codex_home.join("config.toml"),
-    ) {
-        crate::modules::logger::log_warn(&format!(
-            "[Codex Official AppServer] sanitize config before delete_threads failed, continuing: codex_home={}, error={}",
-            codex_home.display(),
-            error
+fn read_thread_from(server: &mut AppServerSession, id: &str) -> Result<JsonValue, String> {
+    let result = server.request(
+        "thread/read",
+        json!({ "threadId": id, "includeTurns": false }),
+    )?;
+    let thread = result
+        .get("thread")
+        .cloned()
+        .ok_or_else(|| format!("官方 thread/read 响应缺少 thread: {}", result))?;
+    if thread.get("id").and_then(JsonValue::as_str) != Some(id) {
+        return Err(format!(
+            "官方 thread/read 返回了错误的会话 ID: expected={}",
+            id
         ));
     }
-    let executable = official_app_server_executable()?;
-    let mut child = build_app_server_command(&executable, codex_home)
-        .spawn()
-        .map_err(|error| {
-            format!(
-                "启动官方 Codex app-server 失败 ({} / CODEX_HOME={}): {}",
-                executable.display(),
-                codex_home.display(),
-                error
-            )
-        })?;
-    crate::modules::logger::log_info(&format!(
-        "[Codex Official AppServer] delete_threads child spawned: codex_home={}, pid={:?}, requested={}",
-        codex_home.display(),
-        child.id(),
-        unique_session_ids.len()
-    ));
+    Ok(thread)
+}
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or("无法读取官方 app-server stdout")?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or("无法读取官方 app-server stderr")?;
-    let mut stdin = child.stdin.take().ok_or("无法写入官方 app-server stdin")?;
-    let (sender, receiver) = mpsc::channel::<String>();
-    let reader = std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            let _ = sender.send(line);
-        }
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines().map_while(Result::ok) {
-            crate::modules::logger::log_warn(&format!(
-                "[Codex Official AppServer][stderr] {}",
-                line
+/// Register a restored rollout through the official API, then set its archive state.
+/// The caller retains its backup until this returns successfully.
+pub(crate) fn register_restored_thread(
+    codex_home: &Path,
+    id: &str,
+    path: &Path,
+    archived: bool,
+    name: Option<&str>,
+) -> Result<(), String> {
+    let mut server = AppServerSession::start(codex_home)?;
+    let resume_path = if archived {
+        // The server refuses to resume a rollout while it lives in
+        // archived_sessions. Unarchive moves it to sessions and returns the
+        // new path; after registration we archive it again.
+        let unarchived = server.request("thread/unarchive", json!({ "threadId": id }))?;
+        if unarchived.pointer("/thread/id").and_then(JsonValue::as_str) != Some(id) {
+            return Err(format!(
+                "官方 thread/unarchive 返回了错误的会话 ID: expected={}",
+                id
             ));
         }
-    });
+        unarchived
+            .pointer("/thread/path")
+            .and_then(JsonValue::as_str)
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("官方 thread/unarchive 响应缺少 thread.path: {}", unarchived))?
+    } else {
+        path.to_path_buf()
+    };
+    let result = server.request(
+        "thread/resume",
+        json!({
+            "threadId": id,
+            "path": resume_path.to_string_lossy(),
+            "excludeTurns": true,
+        }),
+    )?;
+    let returned_id = result
+        .pointer("/thread/id")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| format!("官方 thread/resume 响应缺少 thread.id: {}", result))?;
+    if returned_id != id {
+        return Err(format!(
+            "恢复会话 ID 不匹配: expected={}, returned={}",
+            id, returned_id
+        ));
+    }
+    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+        server.request("thread/name/set", json!({ "threadId": id, "name": name }))?;
+    }
+    if archived {
+        server.request("thread/archive", json!({ "threadId": id }))?;
+    }
+    read_thread_from(&mut server, id)?;
+    Ok(())
+}
 
-    let result = (|| {
-        send_request(
-            &mut stdin,
-            json!({
-                "method": "initialize",
-                "id": 1,
-                "params": {
-                    "clientInfo": {
-                        "name": "cockpit-tools",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                    "capabilities": null,
-                },
-            }),
-        )?;
-        wait_for_response(&receiver, 1)?;
+/// `thread/delete` removes a thread and its spawned descendants. Any partial
+/// failure returns an error with the IDs already acknowledged by the server.
+pub struct ThreadDeleteResult {
+    pub deleted: Vec<String>,
+    pub failures: Vec<String>,
+}
 
-        let mut deleted_count = 0usize;
-        for (index, session_id) in unique_session_ids.iter().enumerate() {
-            let request_id = 2 + index as i64;
-            send_request(
-                &mut stdin,
-                json!({
-                    "method": "thread/delete",
-                    "id": request_id,
-                    "params": { "threadId": session_id },
-                }),
-            )?;
-            wait_for_response_value(&receiver, request_id)
-                .map_err(|error| error.message().to_string())?;
-            deleted_count += 1;
+pub fn delete_threads(
+    codex_home: &Path,
+    session_ids: &[String],
+) -> Result<ThreadDeleteResult, String> {
+    let mut server = AppServerSession::for_deletion(codex_home)?;
+    Ok(delete_threads_with(session_ids, |id| {
+        server
+            .request("thread/delete", json!({ "threadId": id }))
+            .map(|_| ())
+    }))
+}
+
+fn delete_threads_with(
+    session_ids: &[String],
+    mut delete: impl FnMut(&str) -> Result<(), String>,
+) -> ThreadDeleteResult {
+    let mut result = ThreadDeleteResult {
+        deleted: Vec::new(),
+        failures: Vec::new(),
+    };
+    for id in dedupe_session_ids(session_ids) {
+        match delete(&id) {
+            Ok(()) => result.deleted.push(id),
+            Err(error) => result.failures.push(format!("{}: {}", id, error)),
         }
-        Ok::<usize, String>(deleted_count)
-    })();
-
-    finish_child(&mut child);
-    let _ = reader.join();
-    let _ = stderr_reader.join();
-    match &result {
-        Ok(deleted_count) => crate::modules::logger::log_info(&format!(
-            "[Codex Official AppServer] delete_threads completed: codex_home={}, requested={}, deleted={}, elapsed_ms={}",
-            codex_home.display(),
-            unique_session_ids.len(),
-            deleted_count,
-            flow_started.elapsed().as_millis()
-        )),
-        Err(error) => crate::modules::logger::log_warn(&format!(
-            "[Codex Official AppServer] delete_threads failed: codex_home={}, requested={}, elapsed_ms={}, error={}",
-            codex_home.display(),
-            unique_session_ids.len(),
-            flow_started.elapsed().as_millis(),
-            error
-        )),
     }
     result
 }
 
-fn dedupe_session_ids(session_ids: &[String]) -> Vec<String> {
+pub(crate) fn dedupe_session_ids(session_ids: &[String]) -> Vec<String> {
     let mut unique = Vec::new();
     for session_id in session_ids {
         let trimmed = session_id.trim();
@@ -444,7 +287,7 @@ pub(crate) fn official_app_server_executable() -> Result<PathBuf, String> {
     add_codex_app_server_candidates(&mut candidates);
 
     for executable in &candidates {
-        if executable.exists() {
+        if executable.is_file() {
             return Ok(executable.clone());
         }
     }
@@ -471,7 +314,7 @@ fn add_codex_app_server_candidates(candidates: &mut Vec<PathBuf>) {
 
     #[cfg(target_os = "macos")]
     for executable in CODEX_APP_SERVER_MACOS_EXECUTABLES {
-        push_candidate(candidates, PathBuf::from(executable));
+        push_candidate_from_codex_launch_path(candidates, Path::new(executable));
     }
 }
 
@@ -602,6 +445,268 @@ fn build_app_server_command(executable: &Path, codex_home: &Path) -> Command {
     command
 }
 
+enum AppServerTransport {
+    Stdio(AppServerProcess),
+    #[cfg(unix)]
+    Shared(Box<WebSocket<UnixStream>>),
+}
+
+struct AppServerProcess {
+    child: Child,
+    stdin: ChildStdin,
+    receiver: mpsc::Receiver<String>,
+    stdout_reader: Option<JoinHandle<()>>,
+    stderr_reader: Option<JoinHandle<()>>,
+}
+
+struct AppServerSession {
+    transport: AppServerTransport,
+    next_id: i64,
+}
+
+impl AppServerSession {
+    fn for_deletion(codex_home: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        if let Some(socket) = connect_shared_app_server(codex_home)? {
+            return Self::initialize(AppServerTransport::Shared(Box::new(socket)), Some(codex_home));
+        }
+        Self::start(codex_home)
+    }
+
+    fn start(codex_home: &Path) -> Result<Self, String> {
+        let executable = official_app_server_executable()?;
+        let mut child = build_app_server_command(&executable, codex_home)
+            .spawn()
+            .map_err(|error| {
+                format!(
+                    "启动官方 Codex app-server 失败 ({} / CODEX_HOME={}): {}",
+                    executable.display(),
+                    codex_home.display(),
+                    error
+                )
+            })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or("无法读取官方 app-server stdout")?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or("无法读取官方 app-server stderr")?;
+        let stdin = child.stdin.take().ok_or("无法写入官方 app-server stdin")?;
+        let (sender, receiver) = mpsc::channel();
+        let stdout_reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                crate::modules::logger::log_warn(&format!(
+                    "[Codex Official AppServer][stderr] {}",
+                    line
+                ));
+            }
+        });
+        Self::initialize(
+            AppServerTransport::Stdio(AppServerProcess {
+                child,
+                stdin,
+                receiver,
+                stdout_reader: Some(stdout_reader),
+                stderr_reader: Some(stderr_reader),
+            }),
+            None,
+        )
+    }
+
+    fn initialize(transport: AppServerTransport, peer_home: Option<&Path>) -> Result<Self, String> {
+        let mut session = Self {
+            transport,
+            next_id: 1,
+        };
+        let result = session.request(
+            "initialize",
+            codex_cli_daemon::initialize_params(json!({"experimentalApi": true})),
+        )?;
+        if let Some(home) = peer_home {
+            match codex_cli_daemon::control_peer_home_matches(&result, home) {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(format!(
+                        "官方共享 app-server 的 Codex 目录不匹配: {}",
+                        home.display()
+                    ));
+                }
+                None => return Err("官方共享 app-server 握手响应缺少 codexHome".into()),
+            }
+        }
+        session.send(json!({ "method": "initialized" }))?;
+        Ok(session)
+    }
+
+    fn send(&mut self, request: JsonValue) -> Result<(), String> {
+        match &mut self.transport {
+            AppServerTransport::Stdio(process) => send_request(&mut process.stdin, request),
+            #[cfg(unix)]
+            AppServerTransport::Shared(socket) => socket
+                .send(Message::Text(request.to_string().into()))
+                .map_err(|error| format!("写入官方共享 app-server 失败: {}", error)),
+        }
+    }
+
+    fn request(&mut self, method: &str, params: JsonValue) -> Result<JsonValue, String> {
+        self.request_until(method, params, Instant::now() + APP_SERVER_RESPONSE_TIMEOUT)
+            .map_err(|error| error.message().to_string())
+    }
+
+    fn request_until(
+        &mut self,
+        method: &str,
+        params: JsonValue,
+        deadline: Instant,
+    ) -> Result<JsonValue, AppServerWaitFailure> {
+        let deadline = deadline.min(Instant::now() + APP_SERVER_RESPONSE_TIMEOUT);
+        if Instant::now() >= deadline {
+            return Err(AppServerWaitFailure::Timeout(
+                "更新项目归属超时，已导入的会话将保留".into(),
+            ));
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({ "method": method, "id": id, "params": params }))
+            .map_err(AppServerWaitFailure::Response)?;
+        let response = match &mut self.transport {
+            AppServerTransport::Stdio(process) => {
+                wait_for_response_value_until(&process.receiver, id, deadline)?
+            }
+            #[cfg(unix)]
+            AppServerTransport::Shared(socket) => {
+                wait_for_socket_response_until(socket, id, deadline)?
+            }
+        };
+        response.get("result").cloned().ok_or_else(|| {
+            AppServerWaitFailure::Response(format!("官方 app-server {} 响应缺少 result", method))
+        })
+    }
+}
+
+impl Drop for AppServerSession {
+    fn drop(&mut self) {
+        match &mut self.transport {
+            AppServerTransport::Stdio(process) => {
+                finish_child(&mut process.child);
+                if let Some(reader) = process.stdout_reader.take() {
+                    let _ = reader.join();
+                }
+                if let Some(reader) = process.stderr_reader.take() {
+                    let _ = reader.join();
+                }
+            }
+            #[cfg(unix)]
+            AppServerTransport::Shared(socket) => {
+                let _ = socket.close(None);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn connect_shared_app_server(codex_home: &Path) -> Result<Option<WebSocket<UnixStream>>, String> {
+    let path = codex_cli_daemon::unix_control_socket_path(codex_home);
+    let stream = match codex_cli_daemon::connect_control_socket_blocking(codex_home) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => {
+            return Err(format!(
+                "连接官方 app-server 失败 ({}): {}",
+                path.display(),
+                error
+            ))
+        }
+    };
+    stream
+        .set_read_timeout(Some(APP_SERVER_RESPONSE_TIMEOUT))
+        .and_then(|_| stream.set_write_timeout(Some(APP_SERVER_RESPONSE_TIMEOUT)))
+        .map_err(|error| format!("设置官方 app-server 连接超时失败: {}", error))?;
+    let config =
+        tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(32 * 1024 * 1024));
+    // The control socket speaks WebSocket, not the stdio JSONL protocol.
+    // A listening service's handshake failure must not start a second server.
+    let socket = codex_cli_daemon::connect_control_websocket(stream, Some(config)).map_err(|error| {
+        format!(
+            "官方 app-server WebSocket 握手失败 ({}): {}",
+            path.display(),
+            error
+        )
+    })?;
+    Ok(Some(socket))
+}
+
+#[cfg(unix)]
+fn wait_for_socket_response_until(
+    socket: &mut WebSocket<UnixStream>,
+    request_id: i64,
+    deadline: Instant,
+) -> Result<JsonValue, AppServerWaitFailure> {
+    let deadline = deadline.min(Instant::now() + APP_SERVER_RESPONSE_TIMEOUT);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AppServerWaitFailure::Timeout(format!(
+                "等待官方 app-server 响应超时 (id={})",
+                request_id
+            )));
+        }
+        socket
+            .get_mut()
+            .set_read_timeout(Some(remaining))
+            .map_err(|error| {
+                AppServerWaitFailure::Response(format!(
+                    "设置官方 app-server 连接超时失败: {}",
+                    error
+                ))
+            })?;
+        match socket.read().map_err(|error| match &error {
+            tungstenite::Error::Io(io)
+                if matches!(
+                    io.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                AppServerWaitFailure::Timeout(format!(
+                    "等待官方 app-server 响应超时 (id={})",
+                    request_id
+                ))
+            }
+            _ => AppServerWaitFailure::Response(format!("读取官方共享 app-server 失败: {}", error)),
+        })? {
+            Message::Text(line) => {
+                if let Some(response) = parse_response_value(&line, request_id)
+                    .map_err(AppServerWaitFailure::Response)?
+                {
+                    return Ok(response);
+                }
+            }
+            Message::Close(_) => {
+                return Err(AppServerWaitFailure::Response(
+                    "官方共享 app-server 已关闭连接".into(),
+                ))
+            }
+            _ => {}
+        }
+    }
+}
+
 fn send_request(stdin: &mut impl Write, request: JsonValue) -> Result<(), String> {
     let line = serde_json::to_string(&request)
         .map_err(|error| format!("序列化官方 app-server 请求失败: {}", error))?;
@@ -612,10 +717,7 @@ fn send_request(stdin: &mut impl Write, request: JsonValue) -> Result<(), String
         .map_err(|error| format!("写入官方 app-server 请求失败: {}", error))
 }
 
-/// 官方 app-server 响应等待失败：区分「整体无响应」和「单条请求返回错误」。
-///
-/// 批量删除需要据此决定是否继续发送后续请求：app-server 超时说明它已经不可用，
-/// 继续逐条等待只会让整个删除流程长时间卡住，此时应立刻回退到文件方式删除。
+#[derive(Debug)]
 enum AppServerWaitFailure {
     Timeout(String),
     Response(String),
@@ -631,23 +733,6 @@ impl AppServerWaitFailure {
             Self::Timeout(message) | Self::Response(message) => message,
         }
     }
-}
-
-fn wait_for_response(receiver: &mpsc::Receiver<String>, request_id: i64) -> Result<(), String> {
-    wait_for_response_value(receiver, request_id)
-        .map(|_| ())
-        .map_err(|error| error.message().to_string())
-}
-
-fn wait_for_response_value(
-    receiver: &mpsc::Receiver<String>,
-    request_id: i64,
-) -> Result<JsonValue, AppServerWaitFailure> {
-    wait_for_response_value_until(
-        receiver,
-        request_id,
-        Instant::now() + APP_SERVER_RESPONSE_TIMEOUT,
-    )
 }
 
 fn wait_for_response_value_until(
@@ -670,30 +755,38 @@ fn wait_for_response_value_until(
                 request_id
             ))
         })?;
-        let Ok(value) = serde_json::from_str::<JsonValue>(&line) else {
-            continue;
-        };
-        if value.get("id").and_then(JsonValue::as_i64) != Some(request_id) {
-            continue;
-        }
-        if let Some(error) = value.get("error") {
-            crate::modules::logger::log_warn(&format!(
-                "[Codex Official AppServer] response error: id={}, error={}",
-                request_id, error
-            ));
-            return Err(AppServerWaitFailure::Response(format!(
-                "官方 app-server 返回错误 (id={}): {}",
-                request_id, error
-            )));
-        }
-        if value.get("result").is_some() {
+        if let Some(value) =
+            parse_response_value(&line, request_id).map_err(AppServerWaitFailure::Response)?
+        {
             return Ok(value);
         }
-        return Err(AppServerWaitFailure::Response(format!(
+    }
+}
+
+fn parse_response_value(line: &str, request_id: i64) -> Result<Option<JsonValue>, String> {
+    let Ok(value) = serde_json::from_str::<JsonValue>(line) else {
+        return Ok(None);
+    };
+    if value.get("id").and_then(JsonValue::as_i64) != Some(request_id) {
+        return Ok(None);
+    }
+    if let Some(error) = value.get("error") {
+        crate::modules::logger::log_warn(&format!(
+            "[Codex Official AppServer] response error: id={}, error={}",
+            request_id, error
+        ));
+        return Err(format!(
+            "官方 app-server 返回错误 (id={}): {}",
+            request_id, error
+        ));
+    }
+    if value.get("result").is_none() {
+        return Err(format!(
             "官方 app-server 响应缺少 result (id={}): {}",
             request_id, value
-        )));
+        ));
     }
+    Ok(Some(value))
 }
 
 fn finish_child(child: &mut Child) {
@@ -703,3 +796,7 @@ fn finish_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[cfg(test)]
+#[path = "codex_official_app_server_tests.rs"]
+mod tests;

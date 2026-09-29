@@ -4851,13 +4851,17 @@
         "trashSummaryRunningHint": "Le istanze in esecuzione potrebbero richiedere un aggiornamento o un riavvio per mostrare la modifica",
         "trashSummaryFallbackHint": "L'eliminazione ufficiale non è stata completata per {{count}} istanze; i file sono stati rimossi direttamente e Codex si sincronizzerà dopo il riavvio",
         "trashSummaryRebuildFailedHint": "La ricostruzione dell'indice ufficiale della barra laterale non è stata completata per {{count}} istanze; Codex lo ricaricherà dopo il riavvio",
-        "trashSummaryEmpty": "Le conversazioni selezionate non esistono nell'insieme di istanze corrente, nessuna azione necessaria"
+        "trashSummaryEmpty": "Le conversazioni selezionate non esistono nell'insieme di istanze corrente, nessuna azione necessaria",
+        "trashPartial": "{{count}} conversazioni (inclusi i sottoagenti) sono state spostate nel cestino; controlla i seguenti elementi incompleti:",
+        "trashSkipped": "{{count}} conversazioni principali non sono state eliminate; gli altri elementi sono stati elaborati:"
       },
       "groupCount": "{{count}} sessioni",
       "updatedAt": "Aggiornato",
       "labels": {
         "sessionId": "ID sessione",
-        "tokenUsage": "Utilizzo token"
+        "tokenUsage": "Utilizzo token",
+        "sessionCostHint": "Stima in USD basata sui prezzi registrati del modello e del livello di servizio, inclusi input memorizzati nella cache e tariffe per contesti lunghi. Per i livelli storici mancanti si usano stime Standard. Solo questa sessione; gli agenti secondari sono separati. Non è la fattura effettiva dell'abbonamento o del provider.",
+        "sessionCostUnavailable": "Costo non disponibile"
       },
       "locationRunning": " (in esecuzione)",
       "untitled": "Sessione senza titolo",
@@ -5019,7 +5023,8 @@
           "importRead": "Lettura pacchetto sessioni...",
           "importWrite": "Scrittura istanza di destinazione...",
           "importRebuild": "Aggiornamento indice ufficiale sessioni...",
-          "done": "Attività completata"
+          "done": "Attività completata",
+          "exportDownload": "Lettura dei file delle conversazioni..."
         }
       },
       "exportModal": {
@@ -5073,6 +5078,20 @@
         "hint": "Questa sessione esiste su più istanze. Scegli da quale istanza aprire la posizione del file:",
         "rolloutHint": "Questa sessione esiste su più istanze. Scegli da quale istanza aprire il file di sessione:",
         "running": "In esecuzione"
+      },
+      "archive": {
+        "active": "Non archiviata",
+        "all": "Tutti gli stati di archiviazione",
+        "archived": "Archiviata",
+        "label": "Stato di archiviazione"
+      },
+      "childAgents": "Subagenti ({{count}})",
+      "selectConversation": "Seleziona conversazione: {{title}}",
+      "shared": {
+        "emptied": "Cestino svuotato",
+        "purged": "Backup eliminati definitivamente per {{count}} conversazioni e i relativi subagenti",
+        "restored": "Ripristinate {{count}} conversazioni e i relativi subagenti",
+        "trashed": "{{count}} conversazioni e i relativi subagenti spostati nel cestino"
       }
     },
     "sessionUsage": {
@@ -5134,7 +5153,8 @@
         "ready": "{{files}} file, {{requests}} richieste",
         "lastSynced": "Ultima sync {{time}}",
         "deferred": "{{count}} fork in attesa del padre",
-        "errors": "{{count}} file non letti"
+        "errors": "{{count}} file non letti",
+        "unprocessed": "Impossibile conteggiare {{count}} file di sessione per ora"
       },
       "cards": {
         "input": "Token in ingresso",
@@ -7662,7 +7682,14 @@
       "legacyReasonCheck": "Controllo in background"
     },
     "standaloneSwitchRequiresDesktop": "Apri l’app desktop Cockpit Tools per applicare le impostazioni dell’istanza di questo account.",
-    "standaloneProfileMismatch": "Il terminale e l’app desktop usano cartelle Codex predefinite diverse. Cambia account nell’istanza desiderata."
+    "standaloneProfileMismatch": "Il terminale e l’app desktop usano cartelle Codex predefinite diverse. Cambia account nell’istanza desiderata.",
+    "remoteSessions": {
+      "chooseHost": "L'host selezionato non è disponibile. Scegli un altro host.",
+      "host": "Host della sessione",
+      "local": "Locale",
+      "manageHosts": "Gestisci host",
+      "unavailable": "Host rimosso o non disponibile"
+    }
   },
   "githubCopilot": {
     "title": "Gestione account GitHub Copilot",

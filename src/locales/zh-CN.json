@@ -5759,6 +5759,25 @@
       "manualRunStaggerConfirm": "确定立即启动错峰唤醒“{{name}}”吗？将立即唤醒 1 号账号，其余 {{rest}} 个账号每隔 {{minutes}} 分钟由后台依次唤醒。"
     },
     "sessionManager": {
+      "preview": {
+        "open": "预览会话「{{title}}」",
+        "readOnly": "只读预览",
+        "search": "搜索对话",
+        "previous": "上一个匹配消息",
+        "next": "下一个匹配消息",
+        "details": "显示系统消息和工具调用",
+        "user": "你",
+        "assistant": "Codex",
+        "system": "系统",
+        "tool": "工具",
+        "partial": "仅显示部分记录。删除前请核对原始会话文件。",
+        "empty": "此会话没有可预览的文字消息。",
+        "top": "跳到开头",
+        "bottom": "跳到结尾",
+        "prevPage": "上一页",
+        "nextPage": "下一页",
+        "range": "第 {{from}}–{{to}} 条，共 {{total}} 条"
+      },
       "title": "会话管理",
       "desc": "同步、可见性修复、清理与恢复统一放在这里：顶部可一键同步会话、修复会话可见性或从废纸篓恢复，下面按项目展开查看会话并移到废纸篓。",
       "actions": {
@@ -5781,7 +5800,8 @@
       },
       "confirm": {
         "title": "移到废纸篓",
-        "message": "会将所选会话从对应实例中移到废纸篓，便于后续恢复；运行中的实例可能需要重启后才会反映。确认继续？",
+        "message": "确定将所选的 {{count}} 条主会话移到废纸篓吗？之后可以恢复。",
+        "includes": "一并处理 {{counts}}",
         "syncMessage": "将补齐所有实例中缺失的会话，并在目标实例已停止且历史一致时追加新增内容，不覆盖已有字节。分叉历史或运行中目标的已有会话更新会被拒绝。写入前会备份目标文件。确认继续？",
         "repairVisibilityMessage": "会校正官方 Codex state DB 中影响侧边栏显示的会话记录；写入前会先备份将要修改的 state DB。"
       },
@@ -5814,19 +5834,23 @@
         "trashSummaryRunningHint": "运行中的实例可能需要刷新或重启后显示",
         "trashSummaryFallbackHint": "{{count}} 个实例的官方删除未完成，已按文件方式移除，Codex 重启后会同步",
         "trashSummaryRebuildFailedHint": "{{count}} 个实例的官方侧边栏索引重建未完成，重启 Codex 后会重新加载",
-        "trashSummaryEmpty": "所选会话在当前实例集合中不存在，无需处理"
+        "trashSummaryEmpty": "所选会话在当前实例集合中不存在，无需处理",
+        "trashPartial": "已将 {{count}} 条会话（含侧边对话和子代理）移入废纸篓。以下项目未完成或需要检查：",
+        "trashSkipped": "以下 {{count}} 条主会话未删除，已继续处理其他项："
       },
       "groupCount": "{{count}} 条会话",
       "updatedAt": "最近更新",
       "labels": {
         "sessionId": "会话 ID",
+        "sessionCostHint": "按模型及日志记录的服务档位估算美元费用，包含缓存输入和长上下文计价。历史档位未记录时按标准价估算。仅本会话，不含子代理；不代表订阅或服务商实际账单。",
+        "sessionCostUnavailable": "费用未知",
         "tokenUsage": "Token使用"
       },
       "locationRunning": "（运行中）",
       "untitled": "未命名会话",
       "restoreModal": {
         "title": "废纸篓",
-        "hint": "废纸篓中的会话可以恢复到原实例，也可以永久删除以释放磁盘空间。",
+        "hint": "恢复到原实例或永久删除主会话时，其侧边对话和子代理也会一并处理。",
         "emptyTitle": "废纸篓里还没有会话",
         "emptyDesc": "已移到废纸篓的会话会显示在这里。",
         "restoreAction": "恢复选中会话",
@@ -5839,11 +5863,11 @@
         "deleteOne": "永久删除",
         "deleteSelected": "永久删除选中",
         "pickDeleteOne": "请至少选择一条要永久删除的会话",
-        "deleteOneConfirm": "确定要永久删除这个会话吗？删除后无法恢复，预计释放 {{size}}。",
-        "deleteSelectedConfirm": "确定要永久删除选中的 {{count}} 条会话吗？删除后无法恢复，预计释放 {{size}}。",
+        "deleteOneConfirm": "确定要永久删除这条主会话吗？删除后无法恢复，预计释放 {{size}}。",
+        "deleteSelectedConfirm": "确定要永久删除选中的 {{count}} 条主会话吗？删除后无法恢复，预计释放 {{size}}。",
         "permanentDeleteTitle": "永久删除",
         "permanentDeleteAction": "永久删除",
-        "emptyTrashConfirm": "确定要清空废纸篓吗？其中 {{count}} 条会话将被永久删除且无法恢复，预计释放 {{size}}。"
+        "emptyTrashConfirm": "确定要清空废纸篓吗？其中 {{count}} 条主会话将被永久删除且无法恢复，预计释放 {{size}}。"
       },
       "targetModal": {
         "title": "复制到实例",
@@ -5982,7 +6006,8 @@
           "importRead": "正在读取会话包...",
           "importWrite": "正在写入目标实例...",
           "importRebuild": "正在刷新官方会话索引...",
-          "done": "任务已完成"
+          "done": "任务已完成",
+          "exportDownload": "正在读取会话文件..."
         }
       },
       "exportModal": {
@@ -6027,8 +6052,9 @@
       "kindFilter": "会话类型",
       "kind": {
         "conversation": "对话",
-        "external": "外部",
+        "external": "非交互任务",
         "subagent": "子代理",
+        "attached": "侧边对话",
         "all": "全部类型"
       },
       "locationPicker": {
@@ -6036,6 +6062,21 @@
         "hint": "该会话存在于多个实例，请选择要打开文件所在位置的实例：",
         "rolloutHint": "该会话存在于多个实例，请选择要打开会话文件的实例：",
         "running": "运行中"
+      },
+      "shared": {
+        "restored": "已恢复 {{count}} 条主会话及其侧边对话和子代理",
+        "purged": "已永久删除 {{count}} 条主会话及其侧边对话和子代理的备份",
+        "emptied": "废纸篓已清空",
+        "trashed": "已将 {{count}} 条主会话及其侧边对话和子代理移到废纸篓"
+      },
+      "childAgents": "子代理（{{count}}）",
+      "sideChats": "侧边对话（{{count}}）",
+      "selectConversation": "选择对话：{{title}}",
+      "archive": {
+        "active": "未归档",
+        "archived": "已归档",
+        "all": "全部归档状态",
+        "label": "归档状态"
       }
     },
     "sessionUsage": {
@@ -6073,7 +6114,7 @@
       "tab": "会话用量",
       "listTab": "会话列表",
       "title": "会话用量",
-      "desc": "从本机 Codex 会话日志汇总真实 Token 用量，不依赖官方配额或 API 服务请求日志。",
+      "desc": "从所选主机的 Codex 会话日志汇总真实 Token 用量，不依赖官方配额或 API 服务请求日志。",
       "hint": "官方配额是套餐额度；API 服务日志只覆盖走本地网关的请求。这里按会话 JSONL 的每次请求用量增量汇总。",
       "range": {
         "label": "时间范围",
@@ -6095,8 +6136,9 @@
         "idle": "尚未扫描",
         "scanning": "正在扫描会话日志…",
         "ready": "已扫描 {{files}} 个文件，累计 {{requests}} 次请求",
-        "lastSynced": "上次同步 {{time}}",
+        "lastSynced": "上次检查 {{time}}",
         "deferred": "{{count}} 个分叉会话待父会话就绪",
+        "unprocessed": "{{count}} 个会话文件暂未计入统计",
         "errors": "{{count}} 个文件解析失败"
       },
       "cards": {
@@ -6122,7 +6164,7 @@
       },
       "empty": {
         "title": "还没有会话用量",
-        "desc": "打开此页后会在后台扫描本机 Codex 会话日志及多开会话目录。若刚用过 Codex，点刷新即可。"
+        "desc": "打开此页后会在后台扫描所选主机的 Codex 会话日志。若刚用过 Codex，点刷新即可。"
       },
       "rebuildConfirm": {
         "title": "重新扫描",
@@ -7914,7 +7956,14 @@
       "legacyReasonCheck": "后台检查"
     },
     "standaloneSwitchRequiresDesktop": "该账号需要 Cockpit Tools 桌面端写入实例配置，请先启动桌面端。",
-    "standaloneProfileMismatch": "终端与桌面端的默认 Codex 目录不同，请在目标实例中切换账号。"
+    "standaloneProfileMismatch": "终端与桌面端的默认 Codex 目录不同，请在目标实例中切换账号。",
+    "remoteSessions": {
+      "unavailable": "主机已移除或不可用",
+      "chooseHost": "所选主机不可用，请选择其他主机。",
+      "host": "会话所在主机",
+      "local": "本地",
+      "manageHosts": "管理主机"
+    }
   },
   "codebuddy": {
     "sessionManager": {

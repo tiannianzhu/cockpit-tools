@@ -366,3 +366,6 @@ pub(crate) mod main_window_theme;
 pub mod remote_environment;
 #[cfg(test)]
 pub(crate) mod account_storage_tests;
+pub mod remote_codex_sessions;
+
+pub(crate) mod codex_session_index;

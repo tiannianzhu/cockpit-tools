@@ -5030,13 +5030,17 @@
         "trashSummaryRunningHint": "Instance yang berjalan mungkin perlu dimuat ulang atau dimulai ulang agar perubahan terlihat",
         "trashSummaryFallbackHint": "Penghapusan resmi belum selesai pada {{count}} instance; file dihapus langsung dan Codex akan menyinkronkan setelah dimulai ulang",
         "trashSummaryRebuildFailedHint": "Pembangunan ulang indeks sidebar resmi belum selesai pada {{count}} instance; Codex akan memuatnya kembali setelah dimulai ulang",
-        "trashSummaryEmpty": "Percakapan yang dipilih tidak ada di kumpulan instance saat ini, tidak ada yang perlu diproses"
+        "trashSummaryEmpty": "Percakapan yang dipilih tidak ada di kumpulan instance saat ini, tidak ada yang perlu diproses",
+        "trashPartial": "{{count}} percakapan (termasuk subagen) dipindahkan ke Sampah; periksa item yang belum selesai berikut:",
+        "trashSkipped": "{{count}} percakapan induk tidak dihapus; item lainnya telah diproses:"
       },
       "groupCount": "{{count}} sesi",
       "updatedAt": "Diperbarui",
       "labels": {
         "sessionId": "ID sesi",
-        "tokenUsage": "Penggunaan token"
+        "tokenUsage": "Penggunaan token",
+        "sessionCostHint": "Perkiraan USD berdasarkan harga model dan tingkat layanan yang tercatat, termasuk input cache dan tarif konteks panjang. Tingkat historis yang tidak tersedia memakai perkiraan Standar. Hanya sesi ini; agen anak dihitung terpisah. Bukan tagihan langganan atau penyedia sebenarnya.",
+        "sessionCostUnavailable": "Biaya tidak tersedia"
       },
       "locationRunning": " (berjalan)",
       "untitled": "Sesi tanpa judul",
@@ -5198,7 +5202,8 @@
           "importRead": "Membaca paket sesi...",
           "importWrite": "Menulis instance tujuan...",
           "importRebuild": "Memperbarui indeks sesi resmi...",
-          "done": "Tugas selesai"
+          "done": "Tugas selesai",
+          "exportDownload": "Membaca berkas percakapan..."
         }
       },
       "exportModal": {
@@ -5252,6 +5257,20 @@
         "hint": "Sesi ini ada di beberapa instance. Pilih instance untuk membuka lokasi file:",
         "rolloutHint": "Sesi ini ada di beberapa instance. Pilih instance untuk membuka file sesi:",
         "running": "Berjalan"
+      },
+      "archive": {
+        "active": "Tidak diarsipkan",
+        "all": "Semua status arsip",
+        "archived": "Diarsipkan",
+        "label": "Status arsip"
+      },
+      "childAgents": "Subagen ({{count}})",
+      "selectConversation": "Pilih percakapan: {{title}}",
+      "shared": {
+        "emptied": "Sampah dikosongkan",
+        "purged": "Cadangan untuk {{count}} percakapan beserta subagennya dihapus permanen",
+        "restored": "{{count}} percakapan beserta subagennya dipulihkan",
+        "trashed": "{{count}} percakapan beserta subagennya dipindahkan ke Sampah"
       }
     },
     "sessionUsage": {
@@ -5313,7 +5332,8 @@
         "ready": "{{files}} berkas, {{requests}} permintaan",
         "lastSynced": "Sinkron terakhir {{time}}",
         "deferred": "{{count}} fork menunggu induk",
-        "errors": "{{count}} berkas gagal dibaca"
+        "errors": "{{count}} berkas gagal dibaca",
+        "unprocessed": "{{count}} berkas sesi belum dapat dihitung"
       },
       "cards": {
         "input": "Token masuk",
@@ -7709,7 +7729,14 @@
       "legacyReasonCheck": "Pemeriksaan latar"
     },
     "standaloneSwitchRequiresDesktop": "Buka aplikasi desktop Cockpit Tools untuk menerapkan pengaturan instans akun ini.",
-    "standaloneProfileMismatch": "Terminal dan aplikasi desktop menggunakan folder bawaan Codex yang berbeda. Ganti akun di instans yang dituju."
+    "standaloneProfileMismatch": "Terminal dan aplikasi desktop menggunakan folder bawaan Codex yang berbeda. Ganti akun di instans yang dituju.",
+    "remoteSessions": {
+      "chooseHost": "Host terpilih tidak tersedia. Pilih host lain.",
+      "host": "Host sesi",
+      "local": "Lokal",
+      "manageHosts": "Kelola host",
+      "unavailable": "Host dihapus atau tidak tersedia"
+    }
   },
   "codebuddy": {
     "sessionManager": {

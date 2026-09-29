@@ -87,3 +87,4 @@ pub mod codex_multi_agent;
 pub mod codex_proxy_country;
 
 pub mod client_extensions;
+pub mod remote_codex_sessions;

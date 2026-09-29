@@ -5759,6 +5759,25 @@
       "manualRunStaggerConfirm": "Start staggered wakeup \"{{name}}\" now? Account #1 will wake immediately, and the remaining {{rest}} account(s) will wake in the background every {{minutes}} minute(s)."
     },
     "sessionManager": {
+      "preview": {
+        "open": "Preview session “{{title}}”",
+        "readOnly": "Read-only preview",
+        "search": "Search conversation",
+        "previous": "Previous matching message",
+        "next": "Next matching message",
+        "details": "Show system messages and tool calls",
+        "user": "You",
+        "assistant": "Codex",
+        "system": "System",
+        "tool": "Tool",
+        "partial": "Only part of the history is shown. Check the original session file before deleting.",
+        "empty": "No text messages to preview.",
+        "top": "Jump to start",
+        "bottom": "Jump to end",
+        "prevPage": "Previous page",
+        "nextPage": "Next page",
+        "range": "Messages {{from}}–{{to}} of {{total}}"
+      },
       "title": "Session Manager",
       "desc": "Sync, visibility repair, cleanup, and restore live here together: use the top actions to sync sessions, repair session visibility, or restore from Trash, then expand each project to review and trash sessions.",
       "actions": {
@@ -5781,7 +5800,9 @@
       },
       "confirm": {
         "title": "Move to Trash",
-        "message": "Selected sessions will be moved to Trash from their instances so they can be restored later. Running instances may need a restart before the change appears. Continue?",
+        "message": "Move {{count}} selected conversations to Trash? You can restore them later.",
+        "message_one": "Move the selected conversation to Trash? You can restore it later.",
+        "includes": "Also includes {{counts}}",
         "syncMessage": "Add missing sessions across all instances and append new content only when the target instance is stopped and its history matches. Existing bytes are preserved. Updates to diverged histories or running targets are rejected. Target files are backed up before writing. Continue?",
         "repairVisibilityMessage": "Updates the official Codex state DB records that control sidebar session visibility. The state DB files are backed up before writing."
       },
@@ -5814,19 +5835,23 @@
         "trashSummaryRunningHint": "Running instances may need a refresh or restart before the change appears",
         "trashSummaryFallbackHint": "Official deletion did not finish for {{count}} instances; files were removed directly and Codex will sync after a restart",
         "trashSummaryRebuildFailedHint": "Official sidebar index rebuild did not finish for {{count}} instances; Codex will reload it after a restart",
-        "trashSummaryEmpty": "The selected conversations are not present in the current instance set, nothing to do"
+        "trashSummaryEmpty": "The selected conversations are not present in the current instance set, nothing to do",
+        "trashPartial": "Moved {{count}} conversations (including side chats and subagents) to Trash. Review the following incomplete items:",
+        "trashSkipped": "{{count}} parent conversations were not deleted; other items were processed:"
       },
       "groupCount": "{{count}} sessions",
       "updatedAt": "Updated",
       "labels": {
         "sessionId": "Session ID",
+        "sessionCostHint": "Estimated USD at model and recorded service-tier prices, including cached input and long-context rates. Missing historical tiers use Standard estimates. This session only; child agents are separate. Not the actual subscription or provider bill.",
+        "sessionCostUnavailable": "Cost unavailable",
         "tokenUsage": "Token Usage"
       },
       "locationRunning": " (running)",
       "untitled": "Untitled session",
       "restoreModal": {
         "title": "Trash",
-        "hint": "Sessions in Trash can be restored to the original instance or permanently deleted to free disk space.",
+        "hint": "Restoring a conversation to its original instance or permanently deleting it also affects all its side chats and subagents.",
         "emptyTitle": "Trash is empty",
         "emptyDesc": "Sessions moved to Trash will appear here.",
         "restoreAction": "Restore Selected Sessions",
@@ -5839,11 +5864,11 @@
         "deleteOne": "Delete Permanently",
         "deleteSelected": "Delete Selected",
         "pickDeleteOne": "Select at least one session to delete",
-        "deleteOneConfirm": "Permanently delete this session? This cannot be undone. Estimated space freed: {{size}}.",
-        "deleteSelectedConfirm": "Permanently delete the selected {{count}} sessions? This cannot be undone. Estimated space freed: {{size}}.",
+        "deleteOneConfirm": "Permanently delete this conversation? This cannot be undone. Estimated space freed: {{size}}.",
+        "deleteSelectedConfirm": "Permanently delete the selected {{count}} conversations? This cannot be undone. Estimated space freed: {{size}}.",
         "permanentDeleteTitle": "Permanent Delete",
         "permanentDeleteAction": "Delete Permanently",
-        "emptyTrashConfirm": "Empty Trash? {{count}} sessions will be permanently deleted and cannot be restored. Estimated space freed: {{size}}."
+        "emptyTrashConfirm": "Permanently delete all conversations in Trash ({{count}})? This cannot be undone. You’ll free about {{size}}."
       },
       "targetModal": {
         "title": "Copy to Instance",
@@ -5982,7 +6007,8 @@
           "importRead": "Reading session package...",
           "importWrite": "Writing target instance...",
           "importRebuild": "Refreshing official session index...",
-          "done": "Task completed"
+          "done": "Task completed",
+          "exportDownload": "Reading conversation files..."
         }
       },
       "exportModal": {
@@ -6027,8 +6053,9 @@
       "kindFilter": "Session type",
       "kind": {
         "conversation": "Chats",
-        "external": "External",
+        "external": "Non-interactive tasks",
         "subagent": "Subagent",
+        "attached": "Side chat",
         "all": "All types"
       },
       "locationPicker": {
@@ -6036,6 +6063,21 @@
         "hint": "This session exists on multiple instances. Choose which instance to open the file location in:",
         "rolloutHint": "This session exists on multiple instances. Choose which instance to open the session file in:",
         "running": "Running"
+      },
+      "shared": {
+        "restored": "Restored {{count}} conversations with their side chats and subagents",
+        "purged": "Permanently deleted backups for {{count}} conversations with their side chats and subagents",
+        "emptied": "Trash emptied",
+        "trashed": "Moved {{count}} conversations with their side chats and subagents to Trash"
+      },
+      "childAgents": "Subagents ({{count}})",
+      "sideChats": "Side chats ({{count}})",
+      "selectConversation": "Select conversation: {{title}}",
+      "archive": {
+        "active": "Unarchived",
+        "archived": "Archived",
+        "all": "All archive states",
+        "label": "Archive status"
       }
     },
     "sessionUsage": {
@@ -6073,7 +6115,7 @@
       "tab": "Usage",
       "listTab": "Sessions",
       "title": "Session Usage",
-      "desc": "Aggregate real token usage from local Codex session logs, without official quota or API Service request logs.",
+      "desc": "Aggregate real token usage from Codex session logs on the selected host, without official quota or API Service request logs.",
       "hint": "Official quota is plan allowance. API Service logs only cover local-gateway traffic. This view sums per-request JSONL usage deltas.",
       "range": {
         "label": "Range",
@@ -6095,8 +6137,9 @@
         "idle": "Not scanned yet",
         "scanning": "Scanning session logs…",
         "ready": "Scanned {{files}} files, {{requests}} requests",
-        "lastSynced": "Last sync {{time}}",
+        "lastSynced": "Last checked {{time}}",
         "deferred": "{{count}} forked sessions waiting for parent",
+        "unprocessed": "{{count}} session files could not yet be counted",
         "errors": "{{count}} files failed to parse"
       },
       "cards": {
@@ -6122,7 +6165,7 @@
       },
       "empty": {
         "title": "No session usage yet",
-        "desc": "Opening this page scans local Codex session logs and extra-instance homes in the background. If you just used Codex, tap Refresh."
+        "desc": "Opening this page scans Codex session logs on the selected host and extra-instance homes in the background. If you just used Codex, tap Refresh."
       },
       "rebuildConfirm": {
         "title": "Rescan",
@@ -7914,7 +7957,14 @@
       "legacyReasonCheck": "Background check"
     },
     "standaloneSwitchRequiresDesktop": "Open the Cockpit Tools desktop app to apply this account’s instance settings.",
-    "standaloneProfileMismatch": "The terminal and desktop app use different default Codex folders. Switch accounts in the intended instance."
+    "standaloneProfileMismatch": "The terminal and desktop app use different default Codex folders. Switch accounts in the intended instance.",
+    "remoteSessions": {
+      "unavailable": "Host removed or unavailable",
+      "chooseHost": "The selected host is unavailable. Choose another host.",
+      "host": "Session host",
+      "local": "Local",
+      "manageHosts": "Manage hosts"
+    }
   },
   "codebuddy": {
     "sessionManager": {

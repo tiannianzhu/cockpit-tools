@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { deferred, loadHookModule, settlePromises } from '../../../tests/helpers/reactHookHarness';
 import { isStandardCodexOAuthAccount } from '../../types/codex';
-import type { CodexSessionUsageQuery, CodexSessionUsageReport } from '../../types/codex';
+import type { CodexSessionUsageQuery, CodexSessionUsageReport, CodexSessionUsageSyncResult } from '../../types/codex';
 import { buildCodexSessionUsageQuery } from '../../utils/codexSessionUsageQuery';
+import { createInitialSessionUsageCheck } from '../../utils/codexSessionUsageCheck';
 import * as usageFormat from '../../utils/codexSessionUsageFormat';
 import type { CodexSessionUsageRange } from '../../utils/codexStatsRangePreference';
 
@@ -64,6 +65,7 @@ function sessionUsageHarness(invoke: (
           buildCodexSessionUsageQuery(queryRange, id, now),
       },
       '../../utils/codexSessionUsageFormat': usageFormat,
+      '../../utils/codexSessionUsageCheck': { createInitialSessionUsageCheck },
       './CodexUsageTrend': {},
       '../../utils/codexStatsRangePreference': { normalizeCodexSessionUsageRange: () => range },
       '../../hooks/useDurableUiSetting': { useDurableUiSetting: () => range },
@@ -360,6 +362,47 @@ test('a failed scan releases refresh and keeps cached totals visible', async () 
   detail.unmount();
 });
 
+test('remote usage keeps its host source and reuses the manager scan', async () => {
+  const localCommands: string[] = [];
+  const detail = sessionUsageHarness(async (command) => {
+    localCommands.push(command);
+    return usageReport(0);
+  })();
+  const scans = deferred<CodexSessionUsageSyncResult>();
+  const queries: CodexSessionUsageQuery[] = [];
+  let scanCount = 0;
+  let report = usageReport(4);
+  const source = {
+    querySessionUsage: async (query: CodexSessionUsageQuery) => {
+      queries.push(query);
+      return report;
+    },
+    syncSessionUsage: async () => {
+      scanCount++;
+      return scans.promise;
+    },
+  };
+  const initialCheck = createInitialSessionUsageCheck(source.syncSessionUsage);
+  const pending = initialCheck();
+  detail.render(() => detail.exports.CodexSessionUsagePanel({ initialCheck, source }));
+  await settlePromises();
+  assert.equal(detailView(detail).tokens(), 4);
+
+  report = usageReport(9);
+  scans.resolve({
+    report: usageReport(7), imported: 1, skipped: 0, filesScanned: 1, filesChanged: 1,
+    deferredFiles: 0, errors: [], rebuilt: false,
+  });
+  await pending;
+  await settlePromises();
+  assert.equal(detailView(detail).tokens(), 9);
+  assert.equal(scanCount, 1);
+  assert.deepEqual(localCommands, []);
+  assert.ok(queries.length >= 2 && queries.every((query) => !query.includeProjects));
+  assert.equal(nodes(detail.flush()).some((node) => node.type === 'usage-requests'), false);
+  detail.unmount();
+});
+
 test('official lifetime usage follows the chosen OAuth account and distinguishes zero from missing', async () => {
   const requests: string[] = [];
   const pending = deferred<number | null>();
@@ -392,6 +435,7 @@ test('official lifetime usage follows the chosen OAuth account and distinguishes
     '../../types/codex': { isStandardCodexOAuthAccount },
     '../../utils/codexSessionUsageQuery': {},
     '../../utils/codexSessionUsageFormat': usageFormat,
+    '../../utils/codexSessionUsageCheck': { createInitialSessionUsageCheck },
     './CodexUsageTrend': {},
     '../../utils/codexStatsRangePreference': {},
     '../../hooks/useDurableUiSetting': {},

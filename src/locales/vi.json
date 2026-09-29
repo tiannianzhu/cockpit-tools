@@ -4851,13 +4851,17 @@
         "trashSummaryRunningHint": "Các phiên bản đang chạy có thể cần làm mới hoặc khởi động lại để hiển thị thay đổi",
         "trashSummaryFallbackHint": "Việc xóa chính thức chưa hoàn tất ở {{count}} phiên bản; tệp đã được xóa trực tiếp và Codex sẽ đồng bộ sau khi khởi động lại",
         "trashSummaryRebuildFailedHint": "Việc dựng lại chỉ mục thanh bên chính thức chưa hoàn tất ở {{count}} phiên bản; Codex sẽ tải lại sau khi khởi động lại",
-        "trashSummaryEmpty": "Các cuộc trò chuyện đã chọn không tồn tại trong tập hợp phiên bản hiện tại, không cần xử lý"
+        "trashSummaryEmpty": "Các cuộc trò chuyện đã chọn không tồn tại trong tập hợp phiên bản hiện tại, không cần xử lý",
+        "trashPartial": "Đã chuyển {{count}} cuộc trò chuyện (bao gồm tác tử phụ) vào Thùng rác; hãy kiểm tra các mục chưa hoàn tất sau:",
+        "trashSkipped": "{{count}} cuộc trò chuyện chính chưa bị xóa; các mục khác đã được xử lý:"
       },
       "groupCount": "{{count}} phiên",
       "updatedAt": "Đã cập nhật",
       "labels": {
         "sessionId": "ID phiên",
-        "tokenUsage": "Mức dùng token"
+        "tokenUsage": "Mức dùng token",
+        "sessionCostHint": "Ước tính USD theo giá mô hình và cấp dịch vụ đã ghi nhận, bao gồm đầu vào được lưu trong bộ nhớ đệm và giá cho ngữ cảnh dài. Cấp dịch vụ lịch sử bị thiếu được ước tính theo Standard. Chỉ phiên này; các tác tử con được tính riêng. Đây không phải hóa đơn thực tế của gói thuê bao hoặc nhà cung cấp.",
+        "sessionCostUnavailable": "Không có thông tin chi phí"
       },
       "locationRunning": " (đang chạy)",
       "untitled": "Phiên chưa đặt tên",
@@ -5019,7 +5023,8 @@
           "importRead": "Đang đọc gói phiên...",
           "importWrite": "Đang ghi vào phiên bản đích...",
           "importRebuild": "Đang làm mới chỉ mục phiên chính thức...",
-          "done": "Tác vụ đã hoàn tất"
+          "done": "Tác vụ đã hoàn tất",
+          "exportDownload": "Đang đọc tệp trò chuyện..."
         }
       },
       "exportModal": {
@@ -5073,6 +5078,20 @@
         "hint": "Phiên này tồn tại trên nhiều instance. Chọn instance để mở vị trí tệp:",
         "rolloutHint": "Phiên này tồn tại trên nhiều instance. Chọn instance để mở tệp phiên:",
         "running": "Đang chạy"
+      },
+      "archive": {
+        "active": "Chưa lưu trữ",
+        "all": "Tất cả trạng thái lưu trữ",
+        "archived": "Đã lưu trữ",
+        "label": "Trạng thái lưu trữ"
+      },
+      "childAgents": "Tác tử phụ ({{count}})",
+      "selectConversation": "Chọn cuộc trò chuyện: {{title}}",
+      "shared": {
+        "emptied": "Đã làm trống thùng rác",
+        "purged": "Đã xóa vĩnh viễn bản sao lưu của {{count}} cuộc trò chuyện và các tác tử phụ",
+        "restored": "Đã khôi phục {{count}} cuộc trò chuyện và các tác tử phụ",
+        "trashed": "Đã chuyển {{count}} cuộc trò chuyện và các tác tử phụ vào Thùng rác"
       }
     },
     "sessionUsage": {
@@ -5134,7 +5153,8 @@
         "ready": "{{files}} tệp, {{requests}} yêu cầu",
         "lastSynced": "Đồng bộ lần cuối {{time}}",
         "deferred": "{{count}} nhánh đang chờ phiên cha",
-        "errors": "{{count}} tệp không đọc được"
+        "errors": "{{count}} tệp không đọc được",
+        "unprocessed": "Chưa thể tính {{count}} tệp phiên"
       },
       "cards": {
         "input": "Token vào",
@@ -7662,7 +7682,14 @@
       "legacyReasonCheck": "Kiểm tra nền"
     },
     "standaloneSwitchRequiresDesktop": "Mở ứng dụng Cockpit Tools trên máy tính để áp dụng cài đặt phiên bản chạy của tài khoản này.",
-    "standaloneProfileMismatch": "Thiết bị đầu cuối và ứng dụng dùng hai thư mục Codex mặc định khác nhau. Hãy chuyển tài khoản trong đúng phiên bản đang chạy."
+    "standaloneProfileMismatch": "Thiết bị đầu cuối và ứng dụng dùng hai thư mục Codex mặc định khác nhau. Hãy chuyển tài khoản trong đúng phiên bản đang chạy.",
+    "remoteSessions": {
+      "chooseHost": "Máy chủ đã chọn không khả dụng. Hãy chọn máy chủ khác.",
+      "host": "Máy chủ của phiên",
+      "local": "Cục bộ",
+      "manageHosts": "Quản lý máy chủ",
+      "unavailable": "Máy chủ đã bị xóa hoặc không khả dụng"
+    }
   },
   "githubCopilot": {
     "title": "Quản lý tài khoản GitHub Copilot",

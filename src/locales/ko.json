@@ -4851,13 +4851,17 @@
         "trashSummaryRunningHint": "실행 중인 인스턴스는 새로 고침하거나 다시 시작해야 반영될 수 있습니다",
         "trashSummaryFallbackHint": "{{count}}개 인스턴스의 공식 삭제가 완료되지 않아 파일 방식으로 제거했습니다. Codex를 다시 시작하면 동기화됩니다",
         "trashSummaryRebuildFailedHint": "{{count}}개 인스턴스의 공식 사이드바 인덱스 재구성이 완료되지 않았습니다. Codex를 다시 시작하면 다시 불러옵니다",
-        "trashSummaryEmpty": "선택한 대화가 현재 인스턴스 집합에 없어 처리할 항목이 없습니다"
+        "trashSummaryEmpty": "선택한 대화가 현재 인스턴스 집합에 없어 처리할 항목이 없습니다",
+        "trashPartial": "{{count}}개 대화(하위 에이전트 포함)를 휴지통으로 이동했습니다. 다음 미완료 항목을 확인하세요:",
+        "trashSkipped": "상위 대화 {{count}}개가 삭제되지 않았습니다. 다른 항목은 처리했습니다:"
       },
       "groupCount": "{{count}}개 세션",
       "updatedAt": "업데이트됨",
       "labels": {
         "sessionId": "세션 ID",
-        "tokenUsage": "토큰 사용량"
+        "tokenUsage": "토큰 사용량",
+        "sessionCostHint": "기록된 모델 및 서비스 등급 가격을 기준으로 한 USD 추정 비용입니다. 캐시 입력과 긴 컨텍스트 요금이 포함됩니다. 과거 등급 정보가 없으면 Standard로 추정합니다. 이 세션만 포함하며 하위 에이전트는 별도입니다. 실제 구독 또는 제공업체 청구 금액이 아닙니다.",
+        "sessionCostUnavailable": "비용을 사용할 수 없음"
       },
       "locationRunning": " (실행 중)",
       "untitled": "제목 없는 세션",
@@ -5019,7 +5023,8 @@
           "importRead": "세션 패키지 읽는 중...",
           "importWrite": "대상 인스턴스에 쓰는 중...",
           "importRebuild": "공식 세션 인덱스 새로 고치는 중...",
-          "done": "작업 완료"
+          "done": "작업 완료",
+          "exportDownload": "대화 파일을 읽는 중..."
         }
       },
       "exportModal": {
@@ -5073,6 +5078,20 @@
         "hint": "이 세션은 여러 인스턴스에 있습니다. 파일 위치를 열 인스턴스를 선택하세요:",
         "rolloutHint": "이 세션은 여러 인스턴스에 있습니다. 세션 파일을 열 인스턴스를 선택하세요:",
         "running": "실행 중"
+      },
+      "archive": {
+        "active": "보관 해제됨",
+        "all": "모든 보관 상태",
+        "archived": "보관됨",
+        "label": "보관 상태"
+      },
+      "childAgents": "하위 에이전트({{count}})",
+      "selectConversation": "대화 선택: {{title}}",
+      "shared": {
+        "emptied": "휴지통 비움",
+        "purged": "대화 {{count}}개와 하위 에이전트 백업을 영구 삭제함",
+        "restored": "대화 {{count}}개와 하위 에이전트를 복원함",
+        "trashed": "대화 {{count}}개와 하위 에이전트를 휴지통으로 이동함"
       }
     },
     "sessionUsage": {
@@ -5134,7 +5153,8 @@
         "ready": "파일 {{files}}개, 요청 {{requests}}건 집계",
         "lastSynced": "마지막 동기화 {{time}}",
         "deferred": "부모 대기 포크 {{count}}개",
-        "errors": "파싱 실패 {{count}}개"
+        "errors": "파싱 실패 {{count}}개",
+        "unprocessed": "세션 파일 {{count}}개를 아직 계산할 수 없습니다"
       },
       "cards": {
         "input": "입력 Tokens",
@@ -7662,7 +7682,14 @@
       "legacyReasonCheck": "백그라운드 확인"
     },
     "standaloneSwitchRequiresDesktop": "이 계정의 인스턴스 설정을 적용하려면 Cockpit Tools 데스크톱 앱을 실행하세요.",
-    "standaloneProfileMismatch": "터미널과 데스크톱 앱의 기본 Codex 폴더가 다릅니다. 대상 인스턴스에서 계정을 전환하세요."
+    "standaloneProfileMismatch": "터미널과 데스크톱 앱의 기본 Codex 폴더가 다릅니다. 대상 인스턴스에서 계정을 전환하세요.",
+    "remoteSessions": {
+      "chooseHost": "선택한 호스트를 사용할 수 없습니다. 다른 호스트를 선택하세요.",
+      "host": "세션 호스트",
+      "local": "로컬",
+      "manageHosts": "호스트 관리",
+      "unavailable": "호스트가 삭제되었거나 사용할 수 없음"
+    }
   },
   "githubCopilot": {
     "title": "GitHub Copilot 계정 관리",

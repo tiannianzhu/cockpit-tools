@@ -142,6 +142,7 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
     wakeupPresetManagerSignal,
   } = props;
   const serviceModelScope = useMemo(() => codexServiceModelScope(localAccessCollection), [localAccessCollection]);
+  const [sessionHost, setSessionHost] = useState("local");
   const [sessionUsageRequested, setSessionUsageRequested] = useState(false);
   useEffect(() => {
     if (activeTab !== "sessions") setSessionUsageRequested(false);
@@ -992,6 +993,7 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
           {...props}
           onOpenSessionUsage={() => {
             setSessionUsageRequested(true);
+            setSessionHost("local");
             setActiveTab("sessions");
           }}
         />
@@ -1122,7 +1124,11 @@ export function CodexAccountsView(props: CodexAccountsViewProps) {
       )}
 
       {activeTab === "sessions" && (
-        <CodexSessionManager initialView={sessionUsageRequested ? "usage" : "list"} />
+        <CodexSessionManager
+          host={sessionHost}
+          onHostChange={setSessionHost}
+          initialView={sessionUsageRequested ? "usage" : "list"}
+        />
       )}
 
       {apiKeyEditorRead.status !== 'ready' && <AccountFormReadDialog title={t('common.apiKeyAccount')}

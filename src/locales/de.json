@@ -4851,13 +4851,17 @@
         "trashSummaryRunningHint": "Laufende Instanzen zeigen die Änderung erst nach Aktualisieren oder Neustart",
         "trashSummaryFallbackHint": "Für {{count}} Instanzen konnte die offizielle Löschung nicht abgeschlossen werden; die Dateien wurden direkt entfernt und Codex synchronisiert nach einem Neustart",
         "trashSummaryRebuildFailedHint": "Für {{count}} Instanzen wurde der offizielle Sidebar-Index nicht fertig neu aufgebaut; Codex lädt ihn nach einem Neustart neu",
-        "trashSummaryEmpty": "Die ausgewählten Unterhaltungen gibt es in den aktuellen Instanzen nicht, nichts zu tun"
+        "trashSummaryEmpty": "Die ausgewählten Unterhaltungen gibt es in den aktuellen Instanzen nicht, nichts zu tun",
+        "trashPartial": "{{count}} Chats (einschließlich Unteragenten) wurden in den Papierkorb verschoben. Prüfen Sie die folgenden unvollständigen Einträge:",
+        "trashSkipped": "{{count}} übergeordnete Chats wurden nicht gelöscht; die übrigen Einträge wurden verarbeitet:"
       },
       "groupCount": "{{count}} Sitzungen",
       "updatedAt": "Aktualisiert",
       "labels": {
         "sessionId": "Sitzungs-ID",
-        "tokenUsage": "Token-Nutzung"
+        "tokenUsage": "Token-Nutzung",
+        "sessionCostHint": "Geschätzte USD-Kosten anhand der Modell- und aufgezeichneten Service-Level-Preise, einschließlich zwischengespeicherter Eingaben und langem Kontext. Fehlende historische Stufen werden mit Standard geschätzt. Nur diese Sitzung; Unteragenten werden separat berechnet. Keine tatsächliche Abrechnung des Abos oder Anbieters.",
+        "sessionCostUnavailable": "Kosten nicht verfügbar"
       },
       "locationRunning": " (wird ausgeführt)",
       "untitled": "Unbenannte Sitzung",
@@ -5019,7 +5023,8 @@
           "importRead": "Sitzungspaket wird gelesen...",
           "importWrite": "Zielinstanz wird geschrieben...",
           "importRebuild": "Offizieller Sitzungsindex wird aktualisiert...",
-          "done": "Aufgabe abgeschlossen"
+          "done": "Aufgabe abgeschlossen",
+          "exportDownload": "Chat-Dateien werden gelesen..."
         }
       },
       "exportModal": {
@@ -5073,6 +5078,20 @@
         "hint": "Diese Sitzung existiert auf mehreren Instanzen. Wählen Sie die Instanz für den Dateispeicherort:",
         "rolloutHint": "Diese Sitzung existiert auf mehreren Instanzen. Wählen Sie die Instanz für die Sitzungsdatei:",
         "running": "Läuft"
+      },
+      "archive": {
+        "active": "Nicht archiviert",
+        "all": "Alle Archivierungsstatus",
+        "archived": "Archiviert",
+        "label": "Archivierungsstatus"
+      },
+      "childAgents": "Unteragenten ({{count}})",
+      "selectConversation": "Unterhaltung auswählen: {{title}}",
+      "shared": {
+        "emptied": "Papierkorb geleert",
+        "purged": "Backups für {{count}} Unterhaltungen und deren Unteragenten dauerhaft gelöscht",
+        "restored": "{{count}} Unterhaltungen und deren Unteragenten wiederhergestellt",
+        "trashed": "{{count}} Unterhaltungen und deren Unteragenten in den Papierkorb verschoben"
       }
     },
     "sessionUsage": {
@@ -5134,7 +5153,8 @@
         "ready": "{{files}} Dateien, {{requests}} Anfragen erfasst",
         "lastSynced": "Letzte Sync {{time}}",
         "deferred": "{{count}} Forks warten auf die Elternsitzung",
-        "errors": "{{count}} Dateien nicht lesbar"
+        "errors": "{{count}} Dateien nicht lesbar",
+        "unprocessed": "{{count}} Sitzungsdateien konnten noch nicht gezählt werden"
       },
       "cards": {
         "input": "Eingabe-Tokens",
@@ -7662,7 +7682,14 @@
       "legacyReasonCheck": "Hintergrundprüfung"
     },
     "standaloneSwitchRequiresDesktop": "Öffne die Desktop-App von Cockpit Tools, um die Instanzeinstellungen für dieses Konto anzuwenden.",
-    "standaloneProfileMismatch": "Terminal und Desktop-App verwenden verschiedene Codex-Standardordner. Wechsle das Konto in der gewünschten Instanz."
+    "standaloneProfileMismatch": "Terminal und Desktop-App verwenden verschiedene Codex-Standardordner. Wechsle das Konto in der gewünschten Instanz.",
+    "remoteSessions": {
+      "chooseHost": "Der ausgewählte Host ist nicht verfügbar. Wählen Sie einen anderen aus.",
+      "host": "Sitzungs-Host",
+      "local": "Lokal",
+      "manageHosts": "Hosts verwalten",
+      "unavailable": "Host entfernt oder nicht verfügbar"
+    }
   },
   "githubCopilot": {
     "title": "GitHub Copilot-Konten verwalten",

@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, TimeZone, Utc};
+use cockpit_session_usage::rollout;
+pub(crate) use cockpit_session_usage::read_token_stats_from_rollout_uncached;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
@@ -23,8 +25,6 @@ const SESSION_TRASH_ROOT_DIR: &str = "cockpit-tools-codex-session-trash";
 const SESSION_EXPORT_KIND: &str = "codex-session-export";
 const SESSION_EXPORT_VERSION: u32 = 1;
 pub const SESSION_TRANSFER_PROGRESS_EVENT: &str = "codex:session-transfer-progress";
-const SESSION_INDEX_ACTIVITY_DRIFT_SECONDS: i64 = 3_600;
-const TOKEN_STATS_READ_CHUNK_BYTES: usize = 64 * 1024;
 const ROLLOUT_ACTIVITY_READ_CHUNK_BYTES: usize = 64 * 1024;
 const ROLLOUT_ACTIVITY_MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024;
 const CONTENT_SEARCH_READ_CHUNK_BYTES: usize = 64 * 1024;
@@ -48,6 +48,7 @@ pub struct CodexSessionLocation {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexSessionRecord {
+    pub archived: bool,
     pub session_id: String,
     pub title: String,
     pub cwd: String,
@@ -56,41 +57,87 @@ pub struct CodexSessionRecord {
     pub updated_at: Option<i64>,
     pub location_count: usize,
     pub locations: Vec<CodexSessionLocation>,
-    /// conversation | external | subagent — vertical slice of #1510
+    /// conversation | external | subagent | attached — vertical slice of #1510
     #[serde(default = "default_session_kind")]
     pub session_kind: String,
+    pub parent_thread_id: Option<String>,
 }
 
 fn default_session_kind() -> String {
     "conversation".to_string()
 }
 
-/// Classify session for UI filters (conversation / external / subagent).
-/// Empty title defaults to conversation so the default conversation filter
-/// does not hide real chats that have not received a title yet.
-pub fn classify_session_kind(title: &str, cwd: &str) -> String {
-    let title_l = title.trim().to_ascii_lowercase();
-    let cwd_l = cwd.trim().to_ascii_lowercase();
-    if title_l.contains("subagent")
-        || title_l.contains("sub-agent")
-        || title_l.contains("agent run")
-        || cwd_l.contains("/subagent")
-        || cwd_l.contains("\\subagent")
-        || cwd_l.contains("subagent/")
-        || cwd_l.contains("subagent\\")
+// New indexes expose the parent directly. Rollouts also need the explicit
+// attachment marker: ordinary forks share history but remain independent.
+fn attached_parent(payload: &JsonValue) -> Option<&str> {
+    payload.get("attached_thread_parent_id")
+        .or_else(|| payload.get("attachedThreadParentId"))
+        .or_else(|| {
+            if payload.get("attached_thread")?.as_bool()? {
+                payload.get("forked_from_id")
+            } else {
+                None
+            }
+        })
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+/// Classify from Codex session metadata, never from user-authored titles or paths.
+fn classify_session_kind(meta: &JsonValue) -> String {
+    let payload = meta.get("payload").unwrap_or(meta);
+    if attached_parent(payload).is_some() {
+        return "attached".to_string();
+    }
+    let source = payload.get("source");
+    if source
+        .and_then(|value| value.get("subAgent").or_else(|| value.get("subagent")))
+        .is_some()
+        || source.and_then(JsonValue::as_str) == Some("subagent")
     {
         return "subagent".to_string();
     }
-    if title_l.contains("external")
-        || title_l.contains("imported")
-        || title_l.contains("cli run")
-        || cwd_l.contains("imported")
-        || cwd_l.contains("/external")
-        || cwd_l.contains("\\external")
-    {
+    if source.and_then(JsonValue::as_str) == Some("exec") {
         return "external".to_string();
     }
     "conversation".to_string()
+}
+
+/// Only the official thread relation is authoritative; names and fork history are not parents.
+fn parent_thread_id(meta: &JsonValue) -> Option<String> {
+    let payload = meta.get("payload").unwrap_or(meta);
+    if let Some(parent) = attached_parent(payload) {
+        return Some(parent.to_string());
+    }
+    let direct = payload.get("parentThreadId")
+        .or_else(|| payload.get("parent_thread_id"))
+        .and_then(JsonValue::as_str);
+    let nested = payload
+        .get("source")
+        .and_then(|source| {
+            source
+                .get("subAgent")
+                .filter(|value| value.is_object())
+                .or_else(|| source.get("subagent"))
+        })
+        .and_then(|agent| {
+            agent
+                .get("thread_spawn")
+                .or_else(|| agent.get("threadSpawn"))
+        })
+        .and_then(|spawn| {
+            spawn
+                .get("parent_thread_id")
+                .or_else(|| spawn.get("parentThreadId"))
+        })
+        .and_then(JsonValue::as_str);
+    direct
+        .filter(|id| !id.trim().is_empty())
+        .or(nested)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,11 +157,8 @@ pub struct CodexSessionTrashSummary {
     pub trashed_instance_count: usize,
     /// 运行中、删除后可能需要在客户端刷新才可见的实例数。
     pub running_instance_count: usize,
-    /// 官方 `thread/delete` 未完成、已回退到文件方式删除的实例数。
-    pub official_delete_fallback_instance_count: usize,
-    /// 官方侧边栏索引重建失败的实例数。
-    pub metadata_rebuild_failed_instance_count: usize,
     pub trash_dirs: Vec<String>,
+    pub failures: Vec<String>,
     /// 后端兜底文案：前端用翻译键组装提示，键不可用时回退到该文案。
     pub message: String,
 }
@@ -136,6 +180,8 @@ pub struct CodexTrashedSessionRecord {
     pub size_bytes: u64,
     pub location_count: usize,
     pub locations: Vec<CodexTrashedSessionLocation>,
+    pub parent_thread_id: Option<String>,
+    pub session_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -248,7 +294,22 @@ pub struct CodexSessionTransferProgress {
     pub running: bool,
 }
 
-type SessionTransferProgressReporter<'a> = &'a (dyn Fn(CodexSessionTransferProgress) + Send + Sync);
+pub(crate) type SessionTransferProgressReporter<'a> =
+    &'a (dyn Fn(CodexSessionTransferProgress) + Send + Sync);
+
+#[derive(Debug, Clone)]
+pub(crate) struct SessionPackageSource {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: String,
+    pub updated_at: Option<i64>,
+    pub relative_rollout_path: String,
+    pub rollout_path: PathBuf,
+    pub session_index_entry: JsonValue,
+    pub source_instance_id: String,
+    pub source_instance_name: String,
+    pub source_root: Option<PathBuf>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CodexSessionSearchFilter {
@@ -266,7 +327,10 @@ struct CodexSyncInstance {
 
 #[derive(Debug, Clone)]
 struct ThreadSnapshot {
+    archived: bool,
     id: String,
+    session_kind: String,
+    parent_thread_id: Option<String>,
     title: String,
     cwd: String,
     /// 官方客户端可重命名的项目名（工作目录所属项目），缺失时由前端回退到目录名。
@@ -279,33 +343,33 @@ struct ThreadSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionExportManifest {
-    kind: String,
-    package_version: u32,
-    exported_at: String,
-    sessions: Vec<SessionExportManifestItem>,
+pub(crate) struct SessionExportManifest {
+    pub(crate) kind: String,
+    pub(crate) package_version: u32,
+    pub(crate) exported_at: String,
+    pub(crate) sessions: Vec<SessionExportManifestItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionExportManifestItem {
-    session_id: String,
-    title: String,
-    cwd: String,
-    updated_at: Option<i64>,
-    relative_rollout_path: String,
-    file_entry: String,
-    size_bytes: u64,
-    sha256: String,
-    session_index_entry: JsonValue,
-    source_instance: SessionExportInstance,
+pub(crate) struct SessionExportManifestItem {
+    pub(crate) session_id: String,
+    pub(crate) title: String,
+    pub(crate) cwd: String,
+    pub(crate) updated_at: Option<i64>,
+    pub(crate) relative_rollout_path: String,
+    pub(crate) file_entry: String,
+    pub(crate) size_bytes: u64,
+    pub(crate) sha256: String,
+    pub(crate) session_index_entry: JsonValue,
+    pub(crate) source_instance: SessionExportInstance,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionExportInstance {
-    id: String,
-    name: String,
+pub(crate) struct SessionExportInstance {
+    pub(crate) id: String,
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -321,6 +385,13 @@ struct TrashedSessionManifest {
     relative_rollout_path: String,
     session_index_entry: JsonValue,
     deleted_at: Option<String>,
+    #[serde(default)]
+    parent_thread_id: Option<String>,
+    #[serde(default)]
+    session_kind: Option<String>,
+    // Present (possibly empty) on every member of an attached tree.
+    #[serde(default)]
+    segments: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -334,18 +405,6 @@ struct TrashedSessionEntry {
 struct TrashRoot {
     path: PathBuf,
     optional: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct RestoreTrashedSessionOutcome {
-    metadata_rebuild_failed: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct TrashSnapshotsOutcome {
-    metadata_rebuild_failed: bool,
-    /// 官方 app-server 的 `thread/delete` 未完成（不可用或部分失败），已回退到文件方式删除。
-    official_delete_failed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -372,85 +431,14 @@ struct ContentSearchCacheKey {
 /// 从 rollout JSONL 文件中读取 token 统计信息
 /// 返回 (input_tokens, output_tokens, total_tokens)
 fn read_token_stats_from_rollout(rollout_path: &Path) -> Option<(u64, u64, u64)> {
-    let metadata = fs::metadata(rollout_path).ok()?;
-    if let Some(stats) = token_stats::read_cached_token_stats_from_memory(rollout_path, &metadata) {
+    let resolved_path = rollout::resolve_path(rollout_path).ok()?;
+    let metadata = fs::metadata(&resolved_path).ok()?;
+    if let Some(stats) = token_stats::read_cached_token_stats_from_memory(&resolved_path, &metadata) {
         return stats;
     }
-    let stats = read_token_stats_from_rollout_uncached(rollout_path, metadata.len());
-    token_stats::store_token_stats_in_memory(rollout_path, &metadata, stats);
+    let stats = read_token_stats_from_rollout_uncached(&resolved_path, metadata.len());
+    token_stats::store_token_stats_in_memory(&resolved_path, &metadata, stats);
     stats
-}
-
-fn read_token_stats_from_rollout_uncached(
-    rollout_path: &Path,
-    file_len: u64,
-) -> Option<(u64, u64, u64)> {
-    if rollout_reader::is_compressed(rollout_path) {
-        // Compressed byte offsets cannot be used to seek to JSONL records.
-        let mut reader = BufReader::new(rollout_reader::open(rollout_path).ok()?);
-        let mut line = Vec::new();
-        let mut latest = None;
-        // Token-count records are small. Discard the rest of oversized
-        // conversation records without growing the line buffer.
-        while reader
-            .by_ref()
-            .take(rollout_reader::COMPRESSED_TOKEN_RECORD_LIMIT as u64 + 1)
-            .read_until(b'\n', &mut line)
-            .ok()?
-            != 0
-        {
-            if line.len() > rollout_reader::COMPRESSED_TOKEN_RECORD_LIMIT {
-                if line.last() != Some(&b'\n') {
-                    reader.skip_until(b'\n').ok()?;
-                }
-                line.clear();
-                continue;
-            }
-            if let Some(stats) = parse_token_stats_line(&line) {
-                latest = Some(stats);
-            }
-            line.clear();
-        }
-        return latest;
-    }
-
-    let mut file = File::open(rollout_path).ok()?;
-    let mut offset = file_len;
-    let mut pending_prefix = Vec::new();
-
-    while offset > 0 {
-        let chunk_len = TOKEN_STATS_READ_CHUNK_BYTES.min(offset as usize);
-        offset -= chunk_len as u64;
-
-        file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut chunk = vec![0u8; chunk_len];
-        file.read_exact(&mut chunk).ok()?;
-
-        let starts_on_line_boundary =
-            offset == 0 || byte_before_is_newline(&mut file, offset).ok()?;
-        chunk.extend_from_slice(&pending_prefix);
-
-        let parse_from_index = if starts_on_line_boundary {
-            pending_prefix.clear();
-            0
-        } else if let Some(newline_index) = chunk.iter().position(|byte| *byte == b'\n') {
-            pending_prefix = chunk[..newline_index].to_vec();
-            newline_index + 1
-        } else {
-            pending_prefix = chunk;
-            continue;
-        };
-
-        if let Some(stats) = parse_token_stats_lines(&chunk[parse_from_index..]) {
-            return Some(stats);
-        }
-    }
-
-    if pending_prefix.is_empty() {
-        None
-    } else {
-        parse_token_stats_lines(&pending_prefix)
-    }
 }
 
 fn byte_before_is_newline(file: &mut File, offset: u64) -> std::io::Result<bool> {
@@ -462,31 +450,6 @@ fn byte_before_is_newline(file: &mut File, offset: u64) -> std::io::Result<bool>
     let mut byte = [0u8; 1];
     file.read_exact(&mut byte)?;
     Ok(byte[0] == b'\n')
-}
-
-fn parse_token_stats_lines(content: &[u8]) -> Option<(u64, u64, u64)> {
-    content
-        .split(|byte| *byte == b'\n')
-        .rev()
-        .find_map(parse_token_stats_line)
-}
-
-fn parse_token_stats_line(line: &[u8]) -> Option<(u64, u64, u64)> {
-    let raw = String::from_utf8_lossy(line);
-    let trimmed = raw.trim();
-    if !trimmed.contains("\"token_count\"") || !trimmed.contains("\"total_token_usage\"") {
-        return None;
-    }
-
-    let parsed: JsonValue = serde_json::from_str(trimmed).ok()?;
-    if parsed.get("type")?.as_str()? != "event_msg" {
-        return None;
-    }
-    let payload = parsed.get("payload")?;
-    if payload.get("type")?.as_str()? != "token_count" {
-        return None;
-    }
-    rollout_reader::token_totals(payload.get("info")?)
 }
 
 pub fn list_sessions_across_instances(
@@ -522,6 +485,7 @@ pub fn list_sessions_across_instances(
                 session_map
                     .entry(snapshot.id.clone())
                     .or_insert_with(|| CodexSessionRecord {
+                        archived: snapshot.archived,
                         session_id: snapshot.id.clone(),
                         title: snapshot.title.clone(),
                         cwd: snapshot.cwd.clone(),
@@ -529,9 +493,12 @@ pub fn list_sessions_across_instances(
                         updated_at: snapshot.updated_at,
                         location_count: 0,
                         locations: Vec::new(),
-                        session_kind: classify_session_kind(&snapshot.title, &snapshot.cwd),
+                        session_kind: snapshot.session_kind.clone(),
+                        parent_thread_id: snapshot.parent_thread_id.clone(),
                     });
 
+            // A session is archived only when every registered copy is archived.
+            entry.archived &= snapshot.archived;
             if entry.updated_at.is_none() {
                 entry.updated_at = snapshot.updated_at;
             }
@@ -543,6 +510,12 @@ pub fn list_sessions_across_instances(
             }
             if entry.project_name.is_none() {
                 entry.project_name = snapshot.project_name.clone();
+            }
+            if snapshot.session_kind == "attached" {
+                entry.session_kind = snapshot.session_kind.clone();
+            }
+            if entry.parent_thread_id.is_none() {
+                entry.parent_thread_id = snapshot.parent_thread_id.clone();
             }
 
             entry.locations.push(CodexSessionLocation {
@@ -640,7 +613,8 @@ fn rollout_conversation_contains_query(path: &Path, query: &str) -> Result<bool,
 }
 
 fn content_search_cache_key(path: &Path, query: &str) -> Option<ContentSearchCacheKey> {
-    let metadata = fs::metadata(path).ok()?;
+    let resolved_path = rollout::resolve_path(path).ok()?;
+    let metadata = fs::metadata(&resolved_path).ok()?;
     let modified_at_nanos = metadata
         .modified()
         .ok()
@@ -648,7 +622,7 @@ fn content_search_cache_key(path: &Path, query: &str) -> Option<ContentSearchCac
         .map(|value| value.as_nanos());
 
     Some(ContentSearchCacheKey {
-        rollout_path: path.to_path_buf(),
+        rollout_path: resolved_path,
         query: query.to_string(),
         file_len: metadata.len(),
         modified_at_nanos,
@@ -656,8 +630,10 @@ fn content_search_cache_key(path: &Path, query: &str) -> Option<ContentSearchCac
 }
 
 fn rollout_conversation_contains_query_uncached(path: &Path, query: &str) -> Result<bool, String> {
-    let mut file = rollout_reader::open(path)
+    let physical = rollout::resolve_path(path)
         .map_err(|error| format!("打开 rollout 文件失败 ({}): {}", path.display(), error))?;
+    let mut file = rollout_reader::open(&physical)
+        .map_err(|error| format!("打开 rollout 文件失败 ({}): {}", physical.display(), error))?;
     let query_bytes = query.as_bytes();
     if query_bytes.is_empty() {
         return Ok(true);
@@ -674,7 +650,7 @@ fn rollout_conversation_contains_query_uncached(path: &Path, query: &str) -> Res
             .read(&mut chunk)
             .map_err(|error| format!("读取 rollout 文件失败 ({}): {}", path.display(), error))?;
         decoded_bytes += bytes_read as u64;
-        if rollout_reader::is_compressed(path) && (decoded_bytes > 256 * 1024 * 1024 || started.elapsed() > Duration::from_secs(10)) {
+        if rollout_reader::is_compressed(&physical) && (decoded_bytes > 256 * 1024 * 1024 || started.elapsed() > Duration::from_secs(10)) {
             return Err(history_read_error("compressed rollout search exceeds bounded scan"));
         }
         if bytes_read == 0 {
@@ -730,107 +706,201 @@ fn ascii_case_insensitive_contains(value: &[u8], query: &[u8]) -> bool {
     })
 }
 
+#[path = "codex_session_preview.rs"]
+pub(crate) mod preview;
+
 #[path = "codex_session_token_stats.rs"]
 mod token_stats;
 
 pub use token_stats::get_session_token_stats_across_instances;
 
+// thread/delete cascades through spawned agents, but refuses a parent
+// with an attached conversation. Trees are built breadth-first below.
+fn delete_session_trees(
+    trees: &[Vec<ThreadSnapshot>],
+    mut delete: impl FnMut(&[String]) -> Result<modules::codex_official_app_server::ThreadDeleteResult, String>,
+) -> modules::codex_official_app_server::ThreadDeleteResult {
+    use modules::codex_official_app_server::ThreadDeleteResult;
+    let mut failures = Vec::new();
+    let mut roots = Vec::new();
+    'tree: for tree in trees {
+        for side in tree.iter().rev().filter(|s| s.session_kind == "attached") {
+            match delete(std::slice::from_ref(&side.id)) {
+                Ok(result) if result.deleted.contains(&side.id) && rollout_is_missing(&side.rollout_path) => {
+                    continue
+                }
+                Ok(result) => failures.extend(result.failures),
+                Err(error) => failures.push(error),
+            }
+            failures.push(format!(
+                "侧边对话 {} 删除未完成，已跳过主会话 {}",
+                side.id, tree[0].id
+            ));
+            continue 'tree;
+        }
+        roots.push(tree[0].id.clone());
+    }
+    // Only confirmed roots enter the trash. The caller retains partial backups.
+    let mut deleted = Vec::new();
+    if !roots.is_empty() {
+        match delete(&roots) {
+            Ok(result) => {
+                failures.extend(result.failures);
+                deleted = result.deleted;
+            }
+            Err(error) => failures.push(error),
+        }
+    }
+    ThreadDeleteResult { deleted, failures }
+}
+
 pub fn move_sessions_to_trash_across_instances(
     session_ids: Vec<String>,
 ) -> Result<CodexSessionTrashSummary, String> {
-    let requested_ids = session_ids
-        .into_iter()
-        .map(|item| item.trim().to_string())
-        .filter(|item| !item.is_empty())
-        .collect::<HashSet<_>>();
+    let requested_ids = normalize_session_id_list(session_ids);
     if requested_ids.is_empty() {
         return Err("请至少选择一条会话".to_string());
     }
-
     let instances = collect_instances()?;
     let process_entries = modules::process::collect_codex_process_entries();
-    let trash_root = create_trash_root_dir()?;
-    let mut trashed_session_ids = HashSet::new();
-    let mut trashed_instance_count = 0usize;
-    let mut mutated_running_instance_count = 0usize;
-    let mut metadata_rebuild_failed_count = 0usize;
-    let mut official_delete_fallback_count = 0usize;
-
+    let mut plans = Vec::new();
     for instance in &instances {
-        let snapshots = load_thread_snapshots(instance)?
-            .into_iter()
-            .filter(|snapshot| requested_ids.contains(&snapshot.id))
-            .collect::<Vec<_>>();
-        if snapshots.is_empty() {
-            continue;
+        let known = load_thread_snapshots(instance)?;
+        if let Some(child) = known.iter().find(|snapshot| {
+            requested_ids.contains(&snapshot.id)
+                && (snapshot.session_kind == "subagent" || snapshot.parent_thread_id.is_some())
+        }) {
+            return Err(format!(
+                "不能单独删除侧边对话或子代理会话 {}；请删除其主会话",
+                child.id
+            ));
         }
-
-        if is_instance_running(instance, &process_entries) {
-            mutated_running_instance_count += 1;
+        let mut trees = Vec::new();
+        let mut seen = HashSet::new();
+        for id in &requested_ids {
+            let Some(root) = known.iter().find(|snapshot| &snapshot.id == id) else {
+                continue;
+            };
+            seen.insert(root.id.clone());
+            let mut snapshots = vec![root.clone()];
+            let mut parents = HashSet::from([id.clone()]);
+            loop {
+                let next = known
+                    .iter()
+                    .filter(|snapshot| {
+                        snapshot
+                            .parent_thread_id
+                            .as_ref()
+                            .is_some_and(|parent| parents.contains(parent))
+                            && !seen.contains(&snapshot.id)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if next.is_empty() {
+                    break;
+                }
+                parents.clear();
+                for snapshot in next {
+                    parents.insert(snapshot.id.clone());
+                    seen.insert(snapshot.id.clone());
+                    snapshots.push(snapshot);
+                }
+            }
+            trees.push(snapshots);
         }
-
-        let outcome = trash_snapshots_for_instance(instance, &trash_root, &snapshots)?;
-        if outcome.metadata_rebuild_failed {
-            metadata_rebuild_failed_count += 1;
-        }
-        if outcome.official_delete_failed {
-            official_delete_fallback_count += 1;
-        }
-        trashed_instance_count += 1;
-        for snapshot in snapshots {
-            trashed_session_ids.insert(snapshot.id);
+        if !trees.is_empty() {
+            plans.push((instance, trees));
         }
     }
-
-    if trashed_instance_count == 0 {
+    if plans.is_empty() {
         return Ok(CodexSessionTrashSummary {
             requested_session_count: requested_ids.len(),
             trashed_session_count: 0,
             trashed_instance_count: 0,
             running_instance_count: 0,
-            official_delete_fallback_instance_count: 0,
-            metadata_rebuild_failed_instance_count: 0,
             trash_dirs: Vec::new(),
+            failures: Vec::new(),
             message: "所选会话在当前实例集合中不存在，无需处理".to_string(),
         });
     }
-
-    let mut message = if official_delete_fallback_count == 0 {
-        format!(
-            "已将 {} 条会话移到废纸篓，并已在官方 Codex 中删除",
-            trashed_session_ids.len()
-        )
-    } else {
-        format!(
-            "已将 {} 条会话移到废纸篓，并已触发官方 Codex 重建会话索引",
-            trashed_session_ids.len()
-        )
-    };
-    if mutated_running_instance_count > 0 {
-        message.push_str("；运行中的实例可能需要刷新或重启后显示");
+    let trash_root = create_trash_root_dir()?;
+    // Finish all recoverable copies before the first irreversible official delete.
+    for (instance, trees) in &plans {
+        if let Err(error) = backup_session_trees(instance, &trash_root, trees) {
+            // This unique batch has not issued a single deletion yet.
+            let _ = fs::remove_dir_all(&trash_root);
+            return Err(error);
+        }
     }
-    if official_delete_fallback_count > 0 {
-        message.push_str(&format!(
-            "；{} 个实例的官方删除未完成，已按文件方式移除，Codex 重启后会同步",
-            official_delete_fallback_count
-        ));
-    }
-    if metadata_rebuild_failed_count > 0 {
-        message.push_str(&format!(
-            "；{} 个实例的官方侧边栏索引重建未完成，重启 Codex 后会重新加载",
-            metadata_rebuild_failed_count
-        ));
+    let mut deleted_ids = HashSet::new();
+    let mut running = 0;
+    let mut completed_instances = 0;
+    let mut failures = Vec::new();
+    for (instance, trees) in &plans {
+        let result = delete_session_trees(trees, |ids| {
+            modules::codex_official_app_server::delete_threads(&instance.data_dir, ids)
+        });
+        failures.extend(
+            result
+                .failures
+                .into_iter()
+                .map(|error| format!("{}: {}", instance.name, error)),
+        );
+        if !result.deleted.is_empty() {
+            completed_instances += 1;
+            if is_instance_running(instance, &process_entries) {
+                running += 1;
+            }
+        }
+        let deleted = result.deleted.into_iter().collect::<HashSet<_>>();
+        // Internal review agents may not participate in the official spawn cascade.
+        let survivors = trees.iter()
+            .filter(|tree| deleted.contains(&tree[0].id))
+            .flatten().rev()
+            .filter(|s| s.session_kind != "attached" && !rollout_is_missing(&s.rollout_path))
+            .map(|s| s.id.clone()).collect::<Vec<_>>();
+        if !survivors.is_empty() {
+            match modules::codex_official_app_server::delete_threads(&instance.data_dir, &survivors) {
+                Ok(result) => failures.extend(result.failures),
+                Err(error) => failures.push(error),
+            }
+        }
+        for tree in trees {
+            let confirmed = deleted.contains(&tree[0].id);
+            if tree.iter().any(|s| s.session_kind == "attached")
+                && tree.iter().any(|s| rollout_is_missing(&s.rollout_path) != confirmed)
+            {
+                failures.push(format!("{} 删除未全部确认，整组备份保留供排查：{}", tree[0].id, trash_root.display()));
+                continue;
+            }
+            for snapshot in tree {
+                let entry = trash_root.join(format!(
+                    "{}--{}",
+                    sanitize_for_file_name(&instance.id),
+                    sanitize_for_file_name(&snapshot.id)
+                ));
+                let removed = confirmed && rollout_is_missing(&snapshot.rollout_path);
+                if removed {
+                    deleted_ids.insert(snapshot.id.clone());
+                }
+                if let Err(error) = finish_delete_backup(&entry, removed) {
+                    failures.push(format!("{}: {}", snapshot.id, error));
+                }
+            }
+        }
     }
 
     Ok(CodexSessionTrashSummary {
         requested_session_count: requested_ids.len(),
-        trashed_session_count: trashed_session_ids.len(),
-        trashed_instance_count,
-        running_instance_count: mutated_running_instance_count,
-        official_delete_fallback_instance_count: official_delete_fallback_count,
-        metadata_rebuild_failed_instance_count: metadata_rebuild_failed_count,
+        trashed_session_count: deleted_ids.len(),
+        trashed_instance_count: completed_instances,
+        running_instance_count: running,
         trash_dirs: vec![trash_root.to_string_lossy().to_string()],
-        message,
+        failures,
+        message: format!(
+            "已备份并通过官方 Codex 删除 {} 条会话（含侧边对话和子代理）",
+            deleted_ids.len()
+        ),
     })
 }
 
@@ -850,6 +920,8 @@ pub fn list_trashed_sessions_across_instances() -> Result<Vec<CodexTrashedSessio
                 size_bytes: 0,
                 location_count: 0,
                 locations: Vec::new(),
+                parent_thread_id: entry.manifest.parent_thread_id.clone(),
+                session_kind: entry.manifest.session_kind.clone(),
             });
 
         if deleted_at.unwrap_or_default() > record.deleted_at.unwrap_or_default() {
@@ -860,6 +932,12 @@ pub fn list_trashed_sessions_across_instances() -> Result<Vec<CodexTrashedSessio
         }
         if record.cwd.trim().is_empty() {
             record.cwd = entry.manifest.cwd.clone();
+        }
+        if record.parent_thread_id.is_none() {
+            record.parent_thread_id = entry.manifest.parent_thread_id.clone();
+        }
+        if record.session_kind.is_none() {
+            record.session_kind = entry.manifest.session_kind.clone();
         }
 
         record.locations.push(CodexTrashedSessionLocation {
@@ -896,10 +974,9 @@ pub fn delete_trashed_sessions_across_instances(
         return Err("请至少选择一条会话".to_string());
     }
 
-    let entries = load_trash_entries()?
-        .into_iter()
-        .filter(|entry| requested_ids.contains(&entry.manifest.session_id))
-        .collect::<Vec<_>>();
+    let all_entries = load_trash_entries()?;
+    reject_selected_trashed_children(&all_entries, &requested_ids)?;
+    let entries = select_trash_family_entries(&all_entries, &requested_ids);
 
     if entries.is_empty() {
         return Ok(CodexSessionTrashDeleteSummary {
@@ -927,50 +1004,17 @@ pub fn delete_trashed_sessions_across_instances(
 }
 
 pub fn empty_session_trash_across_instances() -> Result<CodexSessionTrashDeleteSummary, String> {
-    let entries = match load_trash_entries() {
-        Ok(entries) => entries,
-        Err(error) => {
-            modules::logger::log_warn(&format!(
-                "清空 Codex 会话废纸篓前读取清单失败，将直接清理废纸篓目录: {}",
-                error
-            ));
-            Vec::new()
-        }
-    };
-    let requested_session_ids = entries
-        .iter()
-        .map(|entry| entry.manifest.session_id.clone())
-        .collect::<HashSet<_>>();
-
-    let mut freed_size_bytes = 0u64;
-    let mut removed_root_count = 0usize;
-    for root in get_session_trash_roots_for_read()? {
-        if !root.path.exists() {
-            continue;
-        }
-        freed_size_bytes =
-            freed_size_bytes.saturating_add(calculate_path_size(&root.path).unwrap_or(0));
-        match remove_path_recursively(&root.path) {
-            Ok(()) => {
-                removed_root_count += 1;
-            }
-            Err(error) if root.optional => {
-                modules::logger::log_warn(&format!(
-                    "清理旧 Codex 会话废纸篓失败，已跳过 ({}): {}",
-                    root.path.display(),
-                    error
-                ));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-
+    // Only purge confirmed entries. A pending backup may be the only copy
+    // of a side conversation if the subsequent parent deletion failed.
+    let entries = load_trash_entries()?;
+    let (requested_session_ids, deleted_entry_count, freed_size_bytes) =
+        delete_trash_entries(&entries)?;
     Ok(CodexSessionTrashDeleteSummary {
         requested_session_count: requested_session_ids.len(),
         deleted_session_count: requested_session_ids.len(),
-        deleted_entry_count: entries.len(),
+        deleted_entry_count,
         freed_size_bytes,
-        message: if removed_root_count == 0 {
+        message: if entries.is_empty() {
             "废纸篓为空，无需清理".to_string()
         } else {
             format!(
@@ -980,6 +1024,63 @@ pub fn empty_session_trash_across_instances() -> Result<CodexSessionTrashDeleteS
             )
         },
     })
+}
+
+fn reject_selected_trashed_children(
+    entries: &[TrashedSessionEntry],
+    requested_ids: &HashSet<String>,
+) -> Result<(), String> {
+    if let Some(child) = entries.iter().find(|entry| {
+        requested_ids.contains(&entry.manifest.session_id)
+            && (entry.manifest.parent_thread_id.is_some()
+                || matches!(entry.manifest.session_kind.as_deref(), Some("subagent" | "attached")))
+    }) {
+        return Err(format!(
+            "不能单独操作侧边对话或子代理会话 {}；请选择其主会话",
+            child.manifest.session_id
+        ));
+    }
+    Ok(())
+}
+
+/// Expand a selected root only through explicit parent links in its own trash batch and instance.
+/// Older manifests have no parent metadata and remain individually restorable.
+fn select_trash_family_entries(
+    entries: &[TrashedSessionEntry],
+    requested_ids: &HashSet<String>,
+) -> Vec<TrashedSessionEntry> {
+    let mut selected = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| requested_ids.contains(&entry.manifest.session_id))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let mut seen = selected.iter().copied().collect::<HashSet<_>>();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (index, candidate) in entries.iter().enumerate() {
+            if seen.contains(&index) {
+                continue;
+            }
+            let Some(parent_id) = candidate.manifest.parent_thread_id.as_deref() else {
+                continue;
+            };
+            if selected.iter().any(|parent_index| {
+                let parent = &entries[*parent_index];
+                parent.manifest.session_id == parent_id
+                    && parent.entry_dir.parent() == candidate.entry_dir.parent()
+                    && parent.manifest.instance_id == candidate.manifest.instance_id
+                    && parent.manifest.instance_root == candidate.manifest.instance_root
+            }) {
+                seen.insert(index);
+                selected.push(index);
+                changed = true;
+            }
+        }
+    }
+    // Insertion order keeps every parent before the children that reference it.
+    selected.into_iter().map(|index| entries[index].clone()).collect()
 }
 
 pub fn restore_sessions_from_trash_across_instances(
@@ -994,10 +1095,9 @@ pub fn restore_sessions_from_trash_across_instances(
         return Err("请至少选择一条会话".to_string());
     }
 
-    let entries = load_trash_entries()?
-        .into_iter()
-        .filter(|entry| requested_ids.contains(&entry.manifest.session_id))
-        .collect::<Vec<_>>();
+    let all_entries = load_trash_entries()?;
+    reject_selected_trashed_children(&all_entries, &requested_ids)?;
+    let mut entries = select_trash_family_entries(&all_entries, &requested_ids);
 
     if entries.is_empty() {
         return Ok(CodexSessionRestoreSummary {
@@ -1005,6 +1105,15 @@ pub fn restore_sessions_from_trash_across_instances(
             restored_session_count: 0,
             restored_instance_count: 0,
             message: "所选会话在废纸篓中不存在，无需恢复".to_string(),
+        });
+    }
+
+    // Keep legacy archive ordering for old backups. Attached histories must
+    // be registered parent-first even when only the child was archived.
+    let attached = entries.iter().any(|e| e.manifest.segments.is_some());
+    if !attached {
+        entries.sort_by_key(|entry| {
+            !Path::new(&entry.manifest.relative_rollout_path).starts_with("archived_sessions")
         });
     }
 
@@ -1018,37 +1127,31 @@ pub fn restore_sessions_from_trash_across_instances(
 
     let mut restored_session_ids = HashSet::new();
     let mut restored_instance_ids = HashSet::new();
-    let mut metadata_rebuild_failed_count = 0usize;
 
     for entry in &entries {
-        let outcome = restore_trashed_session_entry(entry)?;
-        if outcome.metadata_rebuild_failed {
-            metadata_rebuild_failed_count += 1;
-        }
+        restore_trashed_session_entry(entry)?;
         restored_session_ids.insert(entry.manifest.session_id.clone());
         restored_instance_ids.insert(entry.manifest.instance_id.clone());
     }
 
+    // Keep attached trees selectable for retry until every child succeeds.
+    for entry in entries.iter().filter(|e| e.manifest.segments.is_some()) {
+        cleanup_restored_entry(entry);
+    }
     let restored_running_instance = restored_instance_ids
         .iter()
         .any(|instance_id| running_instance_ids.contains(instance_id));
-    let mut message = if restored_running_instance {
+    let message = if restored_running_instance {
         format!(
-            "已恢复 {} 条会话，并已触发官方 Codex 重建会话索引；运行中的实例可能需要刷新或重启后显示",
+            "已恢复 {} 条会话，并已通过官方 Codex 确认恢复；运行中的实例可能需要刷新或重启后显示",
             restored_session_ids.len()
         )
     } else {
         format!(
-            "已恢复 {} 条会话，并已触发官方 Codex 重建会话索引",
+            "已恢复 {} 条会话，并已通过官方 Codex 确认恢复",
             restored_session_ids.len()
         )
     };
-    if metadata_rebuild_failed_count > 0 {
-        message.push_str(&format!(
-            "；{} 个实例的官方侧边栏索引重建未完成，重启 Codex 后会重新加载",
-            metadata_rebuild_failed_count
-        ));
-    }
 
     Ok(CodexSessionRestoreSummary {
         requested_session_count: requested_ids.len(),
@@ -1066,7 +1169,7 @@ pub fn preview_session_export(
         return Err("请至少选择一条会话".to_string());
     }
 
-    let selected_entries = collect_export_session_entries(&requested_ids)?;
+    let selected_entries = collect_export_session_sources(&requested_ids)?;
     let missing_session_count = requested_ids.len().saturating_sub(selected_entries.len());
     let staging = tempfile::tempdir().map_err(|error| history_read_error(&error.to_string()))?;
     let mut catalog = portable_history::Catalog::default();
@@ -1074,35 +1177,35 @@ pub fn preview_session_export(
     let mut unavailable = Vec::new();
     let mut total_size_bytes = 0u64;
 
-    for (number, (instance, mut snapshot)) in selected_entries.into_iter().enumerate() {
+    for (number, mut source) in selected_entries.into_iter().enumerate() {
         let root = staging.path().join(number.to_string());
-        if let Err(reason) = prepare_export_session_entry(&mut snapshot, root.clone(), &mut catalog) {
+        if let Err(reason) = prepare_export_session_source(&mut source, root.clone(), &mut catalog) {
             let _ = fs::remove_dir_all(root);
             unavailable.push(CodexSessionExportUnavailable {
-                session_id: snapshot.id,
-                title: snapshot.title,
+                session_id: source.session_id,
+                title: source.title,
                 reason,
             });
             continue;
         }
-        let size_bytes = fs::metadata(&snapshot.rollout_path)
+        let size_bytes = fs::metadata(&source.rollout_path)
             .map_err(|error| {
                 format!(
                     "读取会话文件大小失败 ({}): {}",
-                    snapshot.rollout_path.display(),
+                    source.rollout_path.display(),
                     error
                 )
             })?
             .len();
         total_size_bytes = total_size_bytes.saturating_add(size_bytes);
         items.push(CodexSessionExportPreviewItem {
-            session_id: snapshot.id.clone(),
-            title: snapshot.title.clone(),
-            cwd: snapshot.cwd.clone(),
-            updated_at: snapshot.updated_at,
+            session_id: source.session_id.clone(),
+            title: source.title.clone(),
+            cwd: source.cwd.clone(),
+            updated_at: source.updated_at,
             size_bytes,
-            source_instance_id: instance.id.clone(),
-            source_instance_name: instance.name.clone(),
+            source_instance_id: source.source_instance_id.clone(),
+            source_instance_name: source.source_instance_name.clone(),
         });
         fs::remove_dir_all(root).map_err(|error| history_read_error(&error.to_string()))?;
     }
@@ -1127,16 +1230,34 @@ pub fn export_sessions(
     if requested_ids.is_empty() {
         return Err("请至少选择一条会话".to_string());
     }
+    let sources = collect_export_session_sources(&requested_ids)?;
+    export_session_package(
+        sources,
+        requested_ids.len(),
+        export_path,
+        transfer_id,
+        progress_reporter,
+    )
+}
+
+pub(crate) fn export_session_package(
+    sources: Vec<SessionPackageSource>,
+    requested_count: usize,
+    export_path: String,
+    transfer_id: Option<String>,
+    progress_reporter: Option<SessionTransferProgressReporter<'_>>,
+) -> Result<CodexSessionExportSummary, String> {
     emit_session_transfer_progress(
         progress_reporter,
         transfer_id.as_deref(),
         "export",
         "collect",
         0,
-        requested_ids.len(),
+        requested_count,
         None,
         true,
     );
+    let (_export_staging, sources) = prepare_export_session_sources(sources)?;
     let export_path = PathBuf::from(export_path.trim());
     if export_path.as_os_str().is_empty() {
         return Err("请选择会话导出文件".to_string());
@@ -1149,50 +1270,47 @@ pub fn export_sessions(
         }
     }
 
-    let (_export_staging, selected_entries) =
-        prepare_export_session_entries(collect_export_session_entries(&requested_ids)?)?;
-    if selected_entries.is_empty() {
+    if sources.is_empty() {
         return Ok(CodexSessionExportSummary {
-            requested_session_count: requested_ids.len(),
+            requested_session_count: requested_count,
             exported_session_count: 0,
-            skipped_session_count: requested_ids.len(),
+            skipped_session_count: requested_count,
             export_path: export_path.to_string_lossy().to_string(),
             message: "所选会话在当前实例集合中不存在，未导出任何内容".to_string(),
         });
     }
 
-    let mut manifest_items = Vec::with_capacity(selected_entries.len());
-    for (index, (instance, snapshot)) in selected_entries.iter().enumerate() {
+    let mut manifest_items = Vec::with_capacity(sources.len());
+    for (index, source) in sources.iter().enumerate() {
         emit_session_transfer_progress(
             progress_reporter,
             transfer_id.as_deref(),
             "export",
             "hash",
             index,
-            selected_entries.len(),
-            Some(snapshot.title.clone()),
+            sources.len(),
+            Some(source.title.clone()),
             true,
         );
-        let (size_bytes, sha256) = sha256_file(&snapshot.rollout_path)?;
-        let relative_rollout_path = snapshot_relative_rollout_path(snapshot);
+        let (size_bytes, sha256) = sha256_file(&source.rollout_path)?;
         let file_entry = format!(
             "files/{:04}-{}/rollout.jsonl",
             index + 1,
-            sanitize_for_file_name(&snapshot.id)
+            sanitize_for_file_name(&source.session_id)
         );
         manifest_items.push(SessionExportManifestItem {
-            session_id: snapshot.id.clone(),
-            title: snapshot.title.clone(),
-            cwd: snapshot.cwd.clone(),
-            updated_at: snapshot.updated_at,
-            relative_rollout_path,
+            session_id: source.session_id.clone(),
+            title: source.title.clone(),
+            cwd: source.cwd.clone(),
+            updated_at: source.updated_at,
+            relative_rollout_path: source.relative_rollout_path.clone(),
             file_entry,
             size_bytes,
             sha256,
-            session_index_entry: snapshot.session_index_entry.clone(),
+            session_index_entry: source.session_index_entry.clone(),
             source_instance: SessionExportInstance {
-                id: instance.id.clone(),
-                name: instance.name.clone(),
+                id: source.source_instance_id.clone(),
+                name: source.source_instance_name.clone(),
             },
         });
     }
@@ -1217,7 +1335,7 @@ pub fn export_sessions(
     write_session_export_package(
         &export_path,
         &manifest,
-        &selected_entries,
+        &sources,
         transfer_id.as_deref(),
         progress_reporter,
     )?;
@@ -1233,9 +1351,9 @@ pub fn export_sessions(
     );
 
     Ok(CodexSessionExportSummary {
-        requested_session_count: requested_ids.len(),
+        requested_session_count: requested_count,
         exported_session_count: manifest.sessions.len(),
-        skipped_session_count: requested_ids.len().saturating_sub(manifest.sessions.len()),
+        skipped_session_count: requested_count.saturating_sub(manifest.sessions.len()),
         export_path: export_path.to_string_lossy().to_string(),
         message: format!("已导出 {} 条会话", manifest.sessions.len()),
     })
@@ -1249,23 +1367,15 @@ pub fn preview_session_import(
     if import_file_path.as_os_str().is_empty() {
         return Err("请选择会话包文件".to_string());
     }
-    let file = File::open(&import_file_path).map_err(|error| error.to_string())?;
-    let mut recovery_archive = ZipArchive::new(file).map_err(|error| error.to_string())?;
+    let mut recovery_archive = open_session_package(&import_file_path)?;
     let manifest = read_session_export_manifest(&mut recovery_archive)?;
     let target = resolve_session_import_target(target_instance_id)?;
-    let target_snapshots = load_thread_snapshots(&target)?;
     let target_index = read_session_index_map(&target.data_dir)?;
-    let target_by_id = target_snapshots
-        .into_iter()
-        .map(|snapshot| (snapshot.id.clone(), snapshot))
-        .collect::<HashMap<_, _>>();
     let existing_instance_names = collect_existing_session_instance_names()?;
 
     let staging = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let mut seen = HashSet::new();
-    let duplicate_ids = manifest.sessions.iter().filter_map(|item| {
-        (!seen.insert(&item.session_id)).then_some(&item.session_id)
-    }).collect::<HashSet<_>>();
+    let duplicate_ids = manifest.duplicate_ids();
+    let target_by_id = load_import_target_snapshots(&target, &manifest, &mut recovery_archive, &HashMap::new())?;
     let mut items = Vec::with_capacity(manifest.sessions.len());
     for (number, item) in manifest.sessions.iter().enumerate() {
         let mut status = "ready".to_string();
@@ -1273,7 +1383,7 @@ pub fn preview_session_import(
 
         let staged = staging.path().join(format!("{number}.jsonl"));
         let verified = validate_manifest_item(item).and_then(|()| {
-            if duplicate_ids.contains(&item.session_id) {
+            if duplicate_ids.contains(item.session_id.as_str()) {
                 return Err(format!("duplicate session ID {}", item.session_id));
             }
             write_imported_rollout_from_archive(&mut recovery_archive, item, &staged, None)
@@ -1368,10 +1478,7 @@ pub fn import_sessions(
         return Err("请选择会话包文件".to_string());
     }
     let target = resolve_session_import_target(target_instance_id)?;
-    let file = File::open(&import_file_path)
-        .map_err(|error| format!("打开会话包失败 ({}): {}", import_file_path.display(), error))?;
-    let mut archive =
-        ZipArchive::new(file).map_err(|error| format!("读取会话包失败: {}", error))?;
+    let mut archive = open_session_package(&import_file_path)?;
     let manifest = read_session_export_manifest(&mut archive)?;
     let mut selected_ids = HashSet::new();
     for item in manifest
@@ -1398,13 +1505,13 @@ pub fn import_sessions(
         .map(|item| (item.session_id.clone(), item.clone()))
         .collect::<HashMap<_, _>>();
 
-    let target_snapshots = load_thread_snapshots(&target)?.into_iter()
-        .map(|snapshot| (snapshot.id.clone(), snapshot)).collect::<HashMap<_, _>>();
-    let mut target_session_ids = target_snapshots.keys().cloned().collect::<HashSet<_>>();
     let mut imported_count = 0usize;
     let mut skipped_count = 0usize;
     let mut mapped_threads = Vec::new();
     let mut metadata_warning = None;
+
+    let target_snapshots = load_import_target_snapshots(&target, &manifest, &mut archive, &cwd_mappings)?;
+    let mut target_session_ids = target_snapshots.keys().cloned().collect::<HashSet<_>>();
 
     for (index, session_id) in requested_ids.iter().enumerate() {
         let Some(item) = manifest_by_id.get(session_id) else {
@@ -1566,7 +1673,7 @@ pub fn resolve_session_rollout_path(
             .iter()
             .find(|instance| instance.id == instance_id)
             .ok_or_else(|| "未找到所选实例".to_string())?;
-        return resolve_rollout_path_from_snapshots(load_thread_snapshots(instance)?, &session_id);
+        return resolve_rollout_path_in_instance(&instance.data_dir, &session_id);
     }
 
     let mut best_snapshot: Option<ThreadSnapshot> = None;
@@ -1592,22 +1699,89 @@ pub fn resolve_session_rollout_path(
     Ok(snapshot.rollout_path)
 }
 
-fn resolve_rollout_path_from_snapshots(
-    snapshots: Vec<ThreadSnapshot>,
+fn resolve_rollout_path_in_instance(root: &Path, session_id: &str) -> Result<PathBuf, String> {
+    let thread = modules::codex_official_app_server::read_thread(root, session_id)?;
+    thread
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("官方会话未返回文件路径: {}", session_id))
+}
+
+pub(crate) fn preview_rollout_path(
     session_id: &str,
+    instance_id: &str,
+    trash: bool,
 ) -> Result<PathBuf, String> {
-    let mut matches = snapshots
-        .into_iter()
-        .filter(|snapshot| snapshot.id == session_id)
-        .map(|snapshot| snapshot.rollout_path)
-        .collect::<Vec<_>>();
-    matches.sort();
-    matches.dedup();
-    match matches.as_slice() {
-        [] => Err("未在所选实例中找到该会话文件".to_string()),
-        [path] => Ok(path.clone()),
-        _ => Err("所选实例中存在多个同 ID 会话文件，无法确定要打开哪一个".to_string()),
+    if session_id.trim().is_empty() || instance_id.trim().is_empty() {
+        return Err("请选择会话和实例".into());
     }
+    if trash {
+        return preview_trashed_rollout_path(
+            &get_session_trash_roots_for_read()?,
+            session_id,
+            instance_id,
+        );
+    }
+    let root = if instance_id == DEFAULT_INSTANCE_ID {
+        modules::codex_instance::get_default_codex_home()?
+    } else {
+        // The regular instance loader can migrate profiles and save the registry.
+        let registry = session_data_dir_for_read()?.join("codex_instances.json");
+        let (store, _) = modules::instance_registry::read(&registry, None)?;
+        let instance = store
+            .instances
+            .into_iter()
+            .find(|item| item.id == instance_id && !item.user_data_dir.trim().is_empty())
+            .ok_or("未找到所选实例")?;
+        PathBuf::from(instance.user_data_dir.trim())
+    };
+    preview_indexed_rollout_path(&root, session_id)
+}
+
+fn preview_indexed_rollout_path(root: &Path, session_id: &str) -> Result<PathBuf, String> {
+    let row = modules::codex_session_index::read_sessions(root)?
+        .into_iter()
+        .find(|row| row.id == session_id)
+        .ok_or("未找到该会话文件")?;
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    verified_preview_rollout(&root, &row.rollout_path, session_id)
+}
+
+fn preview_trashed_rollout_path(
+    roots: &[TrashRoot],
+    session_id: &str,
+    instance_id: &str,
+) -> Result<PathBuf, String> {
+    // Manifests are sorted newest first and pending deletions are excluded.
+    let entry = read_trash_entries(roots, true)?
+        .into_iter()
+        .find(|entry| {
+            entry.manifest.session_id == session_id && entry.manifest.instance_id == instance_id
+        })
+        .ok_or("未找到废纸篓中的会话文件")?;
+    let root = entry.entry_dir.canonicalize().map_err(|e| e.to_string())?;
+    verified_preview_rollout(&root.join("files"), &entry.trashed_rollout_path, session_id)
+}
+
+fn verified_preview_rollout(root: &Path, path: &Path, session_id: &str) -> Result<PathBuf, String> {
+    let resolved = rollout::resolve_path(path).map_err(|e| e.to_string())?;
+    let physical = resolved.canonicalize().map_err(|e| e.to_string())?;
+    if resolved.is_symlink()
+        || !SESSION_DIRS
+            .iter()
+            .any(|dir| physical.starts_with(root.join(dir)))
+        || rollout::logical_path(&physical)
+            .extension()
+            .is_none_or(|ext| ext != "jsonl")
+    {
+        return Err("会话文件路径无效".into());
+    }
+    let meta = rollout_reader::metadata(&physical).map_err(|e| e.to_string())?;
+    if meta.as_ref().and_then(session_meta_id).as_deref() != Some(session_id) {
+        return Err("会话文件与所选会话不匹配".into());
+    }
+    Ok(physical)
 }
 
 fn collect_instances() -> Result<Vec<CodexSyncInstance>, String> {
@@ -1637,7 +1811,7 @@ fn collect_instances() -> Result<Vec<CodexSyncInstance>, String> {
     Ok(instances)
 }
 
-fn normalize_session_id_list(session_ids: Vec<String>) -> HashSet<String> {
+pub(crate) fn normalize_session_id_list(session_ids: Vec<String>) -> HashSet<String> {
     session_ids
         .into_iter()
         .map(|item| item.trim().to_string())
@@ -1649,16 +1823,13 @@ include!("codex_session_export_staging.rs");
 #[path = "codex_session_portable_history.rs"]
 mod portable_history;
 
-fn collect_export_session_entries(
+fn collect_export_session_sources(
     requested_ids: &HashSet<String>,
-) -> Result<Vec<(CodexSyncInstance, ThreadSnapshot)>, String> {
+) -> Result<Vec<SessionPackageSource>, String> {
     let instances = collect_instances()?;
     let mut selected = HashMap::<String, (CodexSyncInstance, ThreadSnapshot)>::new();
     for instance in &instances {
         for snapshot in scan_thread_snapshots(instance, Some(requested_ids))? {
-            if !requested_ids.contains(&snapshot.id) {
-                continue;
-            }
             let should_replace = selected
                 .get(&snapshot.id)
                 .map(|(_, current)| {
@@ -1680,10 +1851,10 @@ fn collect_export_session_entries(
             .cmp(&left.1.updated_at.unwrap_or_default())
             .then_with(|| left.1.title.cmp(&right.1.title))
     });
-    Ok(selected_entries)
+    Ok(selected_entries.into_iter().map(|(instance, snapshot)| snapshot_export_source(instance, snapshot)).collect())
 }
 
-fn emit_session_transfer_progress(
+pub(crate) fn emit_session_transfer_progress(
     progress_reporter: Option<SessionTransferProgressReporter<'_>>,
     transfer_id: Option<&str>,
     operation: &str,
@@ -1775,7 +1946,7 @@ fn normalize_package_entry_path(value: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn validate_manifest_item(item: &SessionExportManifestItem) -> Result<(), String> {
+pub(crate) fn validate_manifest_item(item: &SessionExportManifestItem) -> Result<(), String> {
     if item.session_id.trim().is_empty() {
         return Err("会话包中存在空会话 ID".to_string());
     }
@@ -1793,7 +1964,7 @@ fn validate_manifest_item(item: &SessionExportManifestItem) -> Result<(), String
 fn write_session_export_package(
     export_path: &Path,
     manifest: &SessionExportManifest,
-    selected_entries: &[(CodexSyncInstance, ThreadSnapshot)],
+    sources: &[SessionPackageSource],
     transfer_id: Option<&str>,
     progress_reporter: Option<SessionTransferProgressReporter<'_>>,
 ) -> Result<(), String> {
@@ -1818,12 +1989,7 @@ fn write_session_export_package(
     zip.write_all(&manifest_content)
         .map_err(|error| format!("写入会话包清单失败: {}", error))?;
 
-    for (index, (item, (_, snapshot))) in manifest
-        .sessions
-        .iter()
-        .zip(selected_entries.iter())
-        .enumerate()
-    {
+    for (index, (item, source)) in manifest.sessions.iter().zip(sources.iter()).enumerate() {
         emit_session_transfer_progress(
             progress_reporter,
             transfer_id,
@@ -1836,14 +2002,14 @@ fn write_session_export_package(
         );
         zip.start_file(item.file_entry.as_str(), options.large_file(item.size_bytes >= u32::MAX as u64))
             .map_err(|error| format!("写入会话包文件失败 ({}): {}", item.file_entry, error))?;
-        let mut source = File::open(&snapshot.rollout_path).map_err(|error| {
+        let mut input = File::open(&source.rollout_path).map_err(|error| {
             format!(
                 "打开会话 rollout 文件失败 ({}): {}",
-                snapshot.rollout_path.display(),
+                source.rollout_path.display(),
                 error
             )
         })?;
-        std::io::copy(&mut source, &mut zip)
+        std::io::copy(&mut input, &mut zip)
             .map_err(|error| format!("写入会话包文件失败 ({}): {}", item.file_entry, error))?;
         emit_session_transfer_progress(
             progress_reporter,
@@ -1864,7 +2030,60 @@ fn write_session_export_package(
     Ok(())
 }
 
-fn read_session_export_manifest(
+impl SessionExportManifest {
+    pub(crate) fn duplicate_ids(&self) -> HashSet<&str> {
+        let mut seen = HashSet::new();
+        self.sessions
+            .iter()
+            .filter_map(|item| {
+                let id = item.session_id.as_str();
+                (!seen.insert(id)).then_some(id)
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn open_session_package(path: &Path) -> Result<ZipArchive<File>, String> {
+    let file = File::open(path)
+        .map_err(|error| format!("打开会话包失败 ({}): {}", path.display(), error))?;
+    ZipArchive::new(file).map_err(|error| format!("读取会话包失败: {}", error))
+}
+
+pub(crate) fn read_session_export_manifest_from_path(
+    path: &Path,
+) -> Result<SessionExportManifest, String> {
+    read_session_export_manifest(&mut open_session_package(path)?)
+}
+
+pub(crate) fn read_session_export_entry_bytes(
+    path: &Path,
+    item: &SessionExportManifestItem,
+) -> Result<Vec<u8>, String> {
+    let mut archive = open_session_package(path)?;
+    let staging = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let entry = staging.path().join("verified.jsonl");
+    verify_remote_session_entry(&mut archive, item, &entry)?;
+    fs::read(&entry).map_err(|error| error.to_string())
+}
+
+pub(crate) fn verify_remote_session_entry(
+    archive: &mut ZipArchive<File>,
+    item: &SessionExportManifestItem,
+    path: &Path,
+) -> Result<(), String> {
+    validate_manifest_item(item)?;
+    if item.size_bytes > 64 * 1024 * 1024 {
+        return Err(format!("会话包文件超过 64 MiB 限制: {}", item.session_id));
+    }
+    let meta = verify_session_entry(archive, item, path)?;
+    // The SSH importer registers the original bytes by their exact payload ID.
+    if meta["payload"]["id"].as_str() != Some(item.session_id.as_str()) {
+        return Err(format!("会话包文件 ID 校验失败: {}", item.session_id));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_session_export_manifest(
     archive: &mut ZipArchive<File>,
 ) -> Result<SessionExportManifest, String> {
     let mut manifest_file = archive
@@ -1902,15 +2121,19 @@ fn resolve_import_target_rollout_path(
     target_root: &Path,
     item: &SessionExportManifestItem,
 ) -> PathBuf {
-    let relative_path = normalize_package_entry_path(&item.relative_rollout_path)
+    let relative_path = package_import_relative_path(item);
+    target_root.join(PathBuf::from(relative_path))
+}
+
+pub(crate) fn package_import_relative_path(item: &SessionExportManifestItem) -> String {
+    normalize_package_entry_path(&item.relative_rollout_path)
         .filter(|path| is_safe_rollout_relative_path(path))
         .filter(|path| {
             Uuid::parse_str(&item.session_id).is_err()
                 || modules::codex_history_projection_repair::rollout_file_ids(Path::new(path))
                     .is_some_and(|(logical, _)| logical == item.session_id)
         })
-        .unwrap_or_else(|| generated_import_rollout_relative_path(&item.session_id));
-    target_root.join(PathBuf::from(relative_path))
+        .unwrap_or_else(|| generated_import_rollout_relative_path(&item.session_id))
 }
 
 fn is_safe_rollout_relative_path(value: &str) -> bool {
@@ -1959,12 +2182,11 @@ fn uniquify_rollout_path(path: &Path) -> PathBuf {
     parent.join(format!("{}-import-{}{}", stem, Uuid::new_v4(), extension))
 }
 
-fn write_imported_rollout_from_archive(
+fn verify_session_entry(
     archive: &mut ZipArchive<File>,
     item: &SessionExportManifestItem,
-    target_path: &Path,
-    cwd_override: Option<&str>,
-) -> Result<PathBuf, String> {
+    temp_path: &Path,
+) -> Result<JsonValue, String> {
     let entry_name = normalize_package_entry_path(&item.file_entry)
         .ok_or_else(|| format!("会话包文件路径无效: {}", item.file_entry))?;
     let mut zip_file = archive
@@ -1973,14 +2195,7 @@ fn write_imported_rollout_from_archive(
     if zip_file.size() != item.size_bytes {
         return Err(format!("会话包文件校验失败: {}", item.session_id));
     }
-    let parent = target_path
-        .parent()
-        .ok_or_else(|| format!("无法解析目标会话目录: {}", target_path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("创建目标会话目录失败 ({}): {}", parent.display(), error))?;
-    let staging = tempfile::tempdir_in(parent).map_err(|error| error.to_string())?;
-    let temp_path = staging.path().join("verified.jsonl");
-    let mut output = File::create(&temp_path).map_err(|error| error.to_string())?;
+    let mut output = File::create(temp_path).map_err(|error| error.to_string())?;
     let mut hasher = Sha256::new();
     let mut size_bytes = 0u64;
     let mut buffer = vec![0u8; 64 * 1024];
@@ -2003,7 +2218,7 @@ fn write_imported_rollout_from_archive(
     drop(output);
 
     let sha256 = hex_lower(hasher.finalize().as_slice());
-    let metadata = rollout_reader::metadata(&temp_path)
+    let metadata = rollout_reader::metadata(temp_path)
         .map_err(|error| history_read_error(&error.to_string()))?
         .ok_or_else(|| history_read_error("missing session metadata"))?;
     if size_bytes != item.size_bytes
@@ -2012,9 +2227,26 @@ fn write_imported_rollout_from_archive(
     {
         return Err(format!("会话包文件校验失败: {}", item.session_id));
     }
-    let checked = BufReader::new(File::open(&temp_path).map_err(|e| e.to_string())?);
+    let checked = BufReader::new(File::open(temp_path).map_err(|e| e.to_string())?);
     modules::codex_session_import_paths::ensure_standalone_rollout_reader(checked)?;
 
+    Ok(metadata)
+}
+
+fn write_imported_rollout_from_archive(
+    archive: &mut ZipArchive<File>,
+    item: &SessionExportManifestItem,
+    target_path: &Path,
+    cwd_override: Option<&str>,
+) -> Result<PathBuf, String> {
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| format!("无法解析目标会话目录: {}", target_path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("创建目标会话目录失败 ({}): {}", parent.display(), error))?;
+    let staging = tempfile::tempdir_in(parent).map_err(|error| error.to_string())?;
+    let temp_path = staging.path().join("verified.jsonl");
+    let metadata = verify_session_entry(archive, item, &temp_path)?;
     let mut import_temp_path = temp_path;
     if portable_history::is_paginated(&metadata) {
         // Earlier packages could include a paginated root without an ancestor.
@@ -2057,7 +2289,70 @@ fn imported_rollout_matches(
     let staging = tempfile::tempdir().map_err(|e| e.to_string())?;
     let expected = staging.path().join("rollout-expected.jsonl");
     write_imported_rollout_from_archive(archive, item, &expected, cwd_override)?;
-    Ok(sha256_file(&expected)? == decoded_rollout_hash(rollout)?)
+    Ok(sha256_file(&expected)? == sha256_rollout(rollout)?)
+}
+
+fn load_import_target_snapshots(
+    target: &CodexSyncInstance,
+    manifest: &SessionExportManifest,
+    archive: &mut ZipArchive<File>,
+    cwd_mappings: &HashMap<String, String>,
+) -> Result<HashMap<String, ThreadSnapshot>, String> {
+    let mut snapshots = load_thread_snapshots(target)?.into_iter()
+        .map(|snapshot| (snapshot.id.clone(), snapshot)).collect::<HashMap<_, _>>();
+    for item in &manifest.sessions {
+        if snapshots.contains_key(&item.session_id) || validate_manifest_item(item).is_err() {
+            continue;
+        }
+        // A failed index publication may leave history absent from the official
+        // DB. Inspect only this package's destination and its collision names.
+        let destination = resolve_import_target_rollout_path(&target.data_dir, item);
+        let Some(parent) = destination.parent().filter(|parent| parent.is_dir()) else { continue; };
+        let stem = destination.file_stem().and_then(|name| name.to_str()).ok_or("Invalid import filename")?;
+        let prefix = format!("{stem}-import-");
+        let mut candidates = Vec::new();
+        for entry in fs::read_dir(parent).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if !entry.file_type().map_err(|error| error.to_string())?.is_file() { continue; }
+            let path = rollout::logical_path(&entry.path());
+            let collision = path.file_name().and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix(&prefix))
+                .and_then(|name| name.strip_suffix(".jsonl"))
+                .is_some_and(|suffix| suffix.parse::<usize>().is_ok_and(|number| (1..1000).contains(&number))
+                    || Uuid::parse_str(suffix).is_ok());
+            if path == destination || collision { candidates.push(path); }
+        }
+        candidates.sort();
+        candidates.dedup();
+        let mut conflict = None;
+        for path in candidates {
+            let Some(meta) = read_rollout_session_meta(&path)? else { continue; };
+            if session_meta_id(&meta).as_deref() != Some(item.session_id.as_str()) { continue; }
+            let cwd = session_meta_cwd(&meta).unwrap_or_else(|| item.cwd.clone());
+            let mapped_cwd = resolve_import_cwd_mapping(&item.cwd, cwd_mappings)
+                .or_else(|| (cwd != item.cwd).then_some(cwd.as_str()));
+            let matches = imported_rollout_matches(archive, item, &path, mapped_cwd)?;
+            let snapshot = ThreadSnapshot {
+                archived: path.starts_with(target.data_dir.join("archived_sessions")),
+                session_kind: classify_session_kind(&meta),
+                parent_thread_id: parent_thread_id(&meta),
+                id: item.session_id.clone(), title: item.title.clone(), cwd,
+                project_name: None, updated_at: item.updated_at, rollout_path: path,
+                session_index_entry: item.session_index_entry.clone(),
+                source_root: target.data_dir.clone(),
+            };
+            if matches {
+                snapshots.insert(item.session_id.clone(), snapshot);
+                conflict = None;
+                break;
+            }
+            // Keep changed history visible to import conflict handling so a retry
+            // cannot silently publish another copy of the same session.
+            conflict.get_or_insert(snapshot);
+        }
+        if let Some(snapshot) = conflict { snapshots.insert(item.session_id.clone(), snapshot); }
+    }
+    Ok(snapshots)
 }
 
 fn repair_imported_session_index(
@@ -2138,6 +2433,17 @@ fn build_imported_session_index_entry(
     imported
 }
 
+fn sha256_rollout(path: &Path) -> Result<(u64, String), String> {
+    let path = rollout::resolve_path(path).map_err(|error| error.to_string())?;
+    if !rollout_reader::is_compressed(&path) {
+        return sha256_file(&path);
+    }
+    let staging = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let decoded = staging.path().join("rollout.jsonl");
+    rollout_reader::materialize_bounded(&path, &decoded).map_err(|error| error.to_string())?;
+    sha256_file(&decoded)
+}
+
 fn sha256_file(path: &Path) -> Result<(u64, String), String> {
     let file = File::open(path)
         .map_err(|error| format!("打开文件失败 ({}): {}", path.display(), error))?;
@@ -2145,7 +2451,8 @@ fn sha256_file(path: &Path) -> Result<(u64, String), String> {
 }
 
 fn decoded_rollout_hash(path: &Path) -> Result<(u64, String), String> {
-    rollout_reader::open(path).and_then(sha256_reader)
+    let path = rollout::resolve_path(path).map_err(|error| history_read_error(&error.to_string()))?;
+    rollout_reader::open(&path).and_then(sha256_reader)
         .map_err(|error| history_read_error(&error.to_string()))
 }
 
@@ -2194,89 +2501,48 @@ fn load_thread_snapshots(instance: &CodexSyncInstance) -> Result<Vec<ThreadSnaps
 
 fn scan_thread_snapshots(
     instance: &CodexSyncInstance,
-    export_selection: Option<&HashSet<String>>,
+    selected: Option<&HashSet<String>>,
 ) -> Result<Vec<ThreadSnapshot>, String> {
-    let session_index_map = read_session_index_map(&instance.data_dir)?;
-    let display_context = modules::codex_session_display::SessionDisplayContext::load(&instance.data_dir);
+    if !instance.data_dir.exists() {
+        return Ok(Vec::new());
+    }
+    // SQLite determines membership. The optional index preserves custom
+    // fields for export and recovery without hiding sessions when unreadable.
+    let mut session_index = read_session_index_map(&instance.data_dir).unwrap_or_default();
+    let display = modules::codex_session_display::SessionDisplayContext::load(&instance.data_dir);
     let mut snapshots = Vec::new();
-    let mut readable_plain_paths = HashSet::new();
-    for dir_name in SESSION_DIRS {
-        let root_dir = instance.data_dir.join(dir_name);
-        if !root_dir.exists() {
+    for row in modules::codex_session_index::read_sessions(&instance.data_dir)? {
+        if selected.is_some_and(|ids| !ids.contains(&row.id)) {
             continue;
         }
-        for rollout_path in list_rollout_files(&root_dir)? {
-            let compressed = rollout_reader::is_compressed(&rollout_path);
-            // Sorted discovery visits plain JSONL first. The official reader also
-            // prefers it when both representations of the same path are present.
-            if compressed && readable_plain_paths.contains(&rollout_path.with_extension("")) {
-                continue;
+        let mut metadata = json!({"source": row.source, "attached_thread_parent_id": row.attached_thread_parent_id});
+        if classify_session_kind(&metadata) == "subagent" && parent_thread_id(&metadata).is_none() {
+            match read_rollout_session_meta(&row.rollout_path) {
+                Ok(Some(meta)) => metadata["parentThreadId"] = json!(parent_thread_id(&meta)),
+                Ok(None) => {}
+                Err(error) => modules::logger::log_warn(&format!(
+                    "[Codex Session Manager] 无法补全会话 {} 的父子关系: {}",
+                    row.id, error
+                )),
             }
-            let session_meta = match read_rollout_session_meta(&rollout_path) {
-                Ok(Some(metadata)) => metadata,
-                Ok(None) => continue,
-                Err(error) => {
-                    // Export reads the selected rollout's dependencies separately.
-                    // Fail only when this file may itself be a selected rollout.
-                    let unselected = export_selection.is_some_and(|selected| {
-                        modules::codex_history_projection_repair::rollout_file_ids(&rollout_path)
-                            .is_some_and(|(logical, _)| !selected.contains(&logical))
-                    });
-                    if !unselected {
-                        return Err(error);
-                    }
-                    modules::logger::log_warn(&format!(
-                        "[Codex Session Manager] Cannot read unselected export rollout {}: {error}",
-                        rollout_path.display(),
-                    ));
-                    continue;
-                }
-            };
-            let Some(id) = session_meta_id(&session_meta) else {
-                continue;
-            };
-            if !compressed {
-                readable_plain_paths.insert(rollout_path.clone());
-            }
-            let cwd = session_meta_cwd(&session_meta).unwrap_or_else(|| "未知工作目录".to_string());
-            let index_title = session_index_map
-                .get(&id)
-                .and_then(session_index_title);
-            let title = display_context
-                .resolve_title(&id, index_title.as_deref())
-                .unwrap_or_else(|| id.clone());
-            let project_name = display_context.project_name_for_cwd(&cwd);
-            let updated_at = resolve_thread_snapshot_updated_at_seconds(
-                session_index_map.get(&id),
-                &rollout_path,
-            );
-            let session_index_entry = session_index_map
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| json!({ "id": id, "thread_name": title }));
-
-            snapshots.push(ThreadSnapshot {
-                id,
-                title,
-                cwd,
-                project_name,
-                updated_at,
-                rollout_path,
-                session_index_entry,
-                source_root: instance.data_dir.clone(),
-            });
         }
-    }
-
-    match rollout_reader::current_heads(&instance.data_dir) {
-        Ok(heads) => {
-            let resolved_ids = snapshots.iter().filter(|snapshot| heads.get(&snapshot.id)
-                .is_some_and(|head| rollout_reader::same_storage_path(head, &snapshot.rollout_path)))
-                .map(|snapshot| snapshot.id.clone()).collect::<HashSet<_>>();
-            snapshots.retain(|snapshot| !resolved_ids.contains(&snapshot.id) || heads.get(&snapshot.id)
-                .is_some_and(|head| rollout_reader::same_storage_path(head, &snapshot.rollout_path)));
-        }
-        Err(error) => modules::logger::log_warn(&format!("[Codex Session Manager] current rollout heads unavailable: {error}")),
+        let index_entry = session_index.remove(&row.id);
+        let index_title = index_entry.as_ref().and_then(session_index_title);
+        let title = display.resolve_title(&row.id, index_title.as_deref())
+            .unwrap_or(row.title);
+        snapshots.push(ThreadSnapshot {
+            archived: row.archived,
+            session_kind: classify_session_kind(&metadata),
+            parent_thread_id: parent_thread_id(&metadata),
+            session_index_entry: index_entry.unwrap_or_else(|| json!({"id":row.id,"thread_name":title})),
+            project_name: display.project_name_for_cwd(&row.cwd),
+            id: row.id,
+            title,
+            cwd: row.cwd,
+            updated_at: Some(row.updated_at),
+            rollout_path: row.rollout_path,
+            source_root: instance.data_dir.clone(),
+        });
     }
     Ok(snapshots)
 }
@@ -2320,7 +2586,9 @@ fn history_read_error(detail: &str) -> String {
 }
 
 fn read_rollout_session_meta(path: &Path) -> Result<Option<JsonValue>, String> {
-    rollout_reader::metadata(path).map_err(|error| history_read_error(&error.to_string()))
+    rollout::resolve_path(path)
+        .and_then(|physical| rollout_reader::metadata(&physical))
+        .map_err(|error| history_read_error(&error.to_string()))
 }
 
 fn session_meta_id(meta: &JsonValue) -> Option<String> {
@@ -2345,63 +2613,10 @@ fn session_meta_cwd(meta: &JsonValue) -> Option<String> {
         .map(str::to_string)
 }
 
-fn trash_snapshots_for_instance(
-    instance: &CodexSyncInstance,
-    trash_root: &Path,
-    snapshots: &[ThreadSnapshot],
-) -> Result<TrashSnapshotsOutcome, String> {
-    trash_snapshots_for_instance_with_app_server(
-        instance,
-        trash_root,
-        snapshots,
-        |data_dir, session_ids| {
-            modules::codex_official_app_server::delete_threads(data_dir, session_ids)
-        },
-        |data_dir| modules::codex_official_app_server::rebuild_thread_metadata(data_dir),
-    )
-}
-
-fn trash_snapshots_for_instance_with_app_server<D, F>(
-    instance: &CodexSyncInstance,
-    trash_root: &Path,
-    snapshots: &[ThreadSnapshot],
-    delete_threads: D,
-    rebuild_metadata: F,
-) -> Result<TrashSnapshotsOutcome, String>
-where
-    D: FnOnce(&Path, &[String]) -> Result<usize, String>,
-    F: FnOnce(&Path) -> Result<(), String>,
-{
-    // Back up first; only the official deletion may remove live history.
-    for snapshot in snapshots {
-        copy_snapshot_rollout_to_trash(instance, trash_root, snapshot)?;
-    }
-
-    let session_ids = snapshots
-        .iter()
-        .map(|snapshot| snapshot.id.clone())
-        .collect::<Vec<_>>();
-    // Never bypass the official dependency checks: a paginated fork may still
-    // reference this rollout. A timeout is also an unknown outcome, not consent
-    // to unlink history or rewrite a concurrently appended index.
-    let deletion = delete_threads(&instance.data_dir, &session_ids).and_then(|count| {
-        if count == session_ids.len() { Ok(()) }
-        else { Err(format!("thread/delete confirmed {count}/{}", session_ids.len())) }
-    });
-    deletion.map_err(|error| modules::i18n::translate(
-        &modules::config::get_user_config().language,
-        "codex.sessionManager.messages.deleteNotConfirmed",
-        &[("error", &error)],
-    ))?;
-    let _ = rebuild_metadata; // Official deletion owns its metadata transaction.
-    Ok(TrashSnapshotsOutcome {
-        metadata_rebuild_failed: false,
-        official_delete_failed: false,
-    })
-}
-
 fn create_trash_root_dir() -> Result<PathBuf, String> {
-    let root = get_session_trash_base_dir()?.join(Utc::now().format("%Y%m%d-%H%M%S").to_string());
+    let root = get_session_trash_base_dir()?.join(format!(
+        "{}-{}", Utc::now().format("%Y%m%d-%H%M%S"), Uuid::new_v4()
+    ));
     fs::create_dir_all(&root)
         .map_err(|error| format!("创建会话废纸篓目录失败 ({}): {}", root.display(), error))?;
     Ok(root)
@@ -2416,8 +2631,20 @@ fn get_legacy_session_trash_base_dir() -> Option<PathBuf> {
     Some(home.join(".Trash").join(SESSION_TRASH_ROOT_DIR))
 }
 
+fn session_data_dir_for_read() -> Result<PathBuf, String> {
+    // Preserve account::get_data_dir's test overrides without creating a directory.
+    for key in ["COCKPIT_TOOLS_TEST_DATA_DIR", "COCKPIT_TEST_DATA_DIR"] {
+        if let Ok(path) = std::env::var(key) {
+            if !path.trim().is_empty() {
+                return Ok(PathBuf::from(path.trim()));
+            }
+        }
+    }
+    modules::account::resolve_data_dir()
+}
+
 fn get_session_trash_roots_for_read() -> Result<Vec<TrashRoot>, String> {
-    let primary = get_session_trash_base_dir()?;
+    let primary = session_data_dir_for_read()?.join(SESSION_TRASH_ROOT_DIR);
     let mut roots = vec![TrashRoot {
         path: primary.clone(),
         optional: false,
@@ -2433,21 +2660,107 @@ fn get_session_trash_roots_for_read() -> Result<Vec<TrashRoot>, String> {
     Ok(roots)
 }
 
-/// 把会话文件复制进废纸篓（保留修改时间）。删除动作在官方 app-server 中执行成功时
-/// 会移除原文件；未成功时保留原件和备份，不绕过官方依赖检查。
+// Only NotFound confirms deletion; an unreadable rollout remains unconfirmed.
+fn rollout_is_missing(path: &Path) -> bool {
+    rollout::resolve_path(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn finish_delete_backup(entry: &Path, deleted: bool) -> Result<(), String> {
+    let path = entry.join("manifest.json");
+    let mut manifest: JsonValue =
+        serde_json::from_str(&fs::read_to_string(&path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    if deleted {
+        manifest["deletionPending"] = json!(false);
+        return modules::atomic_write::write_string_atomic(&path, &manifest.to_string())
+            .map_err(|e| e.to_string());
+    }
+    let original = Path::new(manifest["originalRolloutPath"].as_str().ok_or("缺少原会话路径")?);
+    let backup = entry
+        .join("files")
+        .join(manifest["relativeRolloutPath"].as_str().ok_or("缺少备份路径")?);
+    if let (Ok(original_hash), Ok(backup_hash)) = (sha256_file(original), sha256_file(&backup)) {
+        let intact = manifest["segments"].as_array().into_iter().flatten().all(|file| {
+            let Some(relative) = file.as_str() else { return false };
+            let Some(root) = manifest["instanceRoot"].as_str() else { return false };
+            matches!((sha256_file(&Path::new(root).join(relative)), sha256_file(&entry.join("segments").join(relative))),
+                     (Ok(left), Ok(right)) if left == right)
+        });
+        if original_hash == backup_hash && intact {
+            return fs::remove_dir_all(entry).map_err(|e| e.to_string());
+        }
+    }
+    Err(format!(
+        "删除结果或原文件状态不确定，备份保留供排查，不进入废纸篓：{}",
+        entry.display()
+    ))
+}
+
+// A side conversation can reference a non-head segment of its parent.
+// Scan filenames once per instance, only for affected trees, never following
+// fork history into a different logical session.
+fn backup_session_trees(
+    instance: &CodexSyncInstance,
+    trash_root: &Path,
+    trees: &[Vec<ThreadSnapshot>],
+) -> Result<(), String> {
+    let mut segments: HashMap<_, _> = trees
+        .iter()
+        .filter(|tree| tree.iter().any(|s| s.session_kind == "attached"))
+        .flatten()
+        .map(|s| (&s.id, (&s.rollout_path, Vec::new())))
+        .collect();
+    if !segments.is_empty() {
+        for dir in SESSION_DIRS.map(|name| instance.data_dir.join(name)) {
+            if dir.is_symlink() {
+                return Err(format!("会话目录不能是符号链接：{}", dir.display()));
+            }
+            if !dir.try_exists().map_err(|e| e.to_string())? {
+                continue;
+            }
+            for path in list_rollout_files(&dir)? {
+                let Some((id, _)) = modules::codex_history_projection_repair::rollout_file_ids(&path) else {
+                    continue;
+                };
+                let Some((head, extra)) = segments.get_mut(&id) else {
+                    continue;
+                };
+                if !rollout_reader::same_storage_path(&path, head)
+                    && rollout::resolve_path(&path).map_err(|e| e.to_string())? == path
+                {
+                    let relative = path.strip_prefix(&instance.data_dir).map_err(|e| e.to_string())?;
+                    extra.push(path_to_package_path(relative).ok_or("无效的历史分段路径")?);
+                }
+            }
+        }
+    }
+    for snapshot in trees.iter().flatten() {
+        let files = segments.get(&snapshot.id).map(|(_, files)| files.as_slice());
+        copy_snapshot_rollout_to_trash(instance, trash_root, snapshot, files)?;
+    }
+    Ok(())
+}
+
 fn copy_snapshot_rollout_to_trash(
     instance: &CodexSyncInstance,
     trash_root: &Path,
     snapshot: &ThreadSnapshot,
+    segments: Option<&[String]>,
 ) -> Result<(), String> {
-    if !snapshot.rollout_path.exists() {
-        return Ok(());
-    }
+    let resolved_path = rollout::resolve_path(&snapshot.rollout_path).map_err(|error| {
+        format!("无法定位会话文件，无法备份，未执行删除 ({}): {}", snapshot.rollout_path.display(), error)
+    })?;
 
-    let relative_path = snapshot
-        .rollout_path
-        .strip_prefix(&snapshot.source_root)
-        .unwrap_or(snapshot.rollout_path.as_path());
+    let source_root = fs::canonicalize(&snapshot.source_root)
+        .map_err(|error| format!("无法定位会话根目录: {}", error))?;
+    let source_path = fs::canonicalize(&resolved_path)
+        .map_err(|error| format!("无法定位会话文件: {}", error))?;
+    let relative_path = source_path.strip_prefix(&source_root).map_err(|_| {
+        format!(
+            "会话路径不在实例目录中，未执行删除: {}",
+            source_path.display()
+        )
+    })?;
     let entry_dir = trash_root.join(format!(
         "{}--{}",
         sanitize_for_file_name(&instance.id),
@@ -2459,19 +2772,36 @@ fn copy_snapshot_rollout_to_trash(
             .map_err(|error| format!("创建废纸篓会话目录失败 ({}): {}", parent.display(), error))?;
     }
 
-    let manifest = json!({
+    if let Some(files) = segments {
+        for file in files {
+            let source = source_root.join(file);
+            let target = entry_dir.join("segments").join(file);
+            fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
+            fs::copy(&source, &target).map_err(|e| format!("备份历史分段失败: {e}"))?;
+            if rollout_session_id(&target)?.as_ref() != Some(&snapshot.id) {
+                return Err(format!("历史分段与会话 {} 不匹配，未执行删除", snapshot.id));
+            }
+        }
+    }
+    let mut manifest = json!({
+        "deletionPending": true,
         "sessionId": snapshot.id,
         "title": snapshot.title,
         "cwd": snapshot.cwd,
         "instanceId": instance.id,
         "instanceName": instance.name,
         "instanceRoot": instance.data_dir,
-        "originalRolloutPath": snapshot.rollout_path,
+        "originalRolloutPath": resolved_path,
         "relativeRolloutPath": relative_path.to_string_lossy(),
         "sessionIndexEntry": snapshot.session_index_entry,
         "deletedAt": Utc::now().to_rfc3339(),
+        "parentThreadId": snapshot.parent_thread_id,
+        "sessionKind": snapshot.session_kind,
     });
 
+    if let Some(files) = segments {
+        manifest["segments"] = json!(files);
+    }
     fs::create_dir_all(&entry_dir)
         .map_err(|error| format!("创建废纸篓条目失败 ({}): {}", entry_dir.display(), error))?;
     let manifest_path = entry_dir.join("manifest.json");
@@ -2489,15 +2819,18 @@ fn copy_snapshot_rollout_to_trash(
             )
         },
     )?;
-    let modified_at = modules::codex_session_file_time::read_modified_time(&snapshot.rollout_path);
-    fs::copy(&snapshot.rollout_path, &file_target).map_err(|error| {
+    let modified_at = modules::codex_session_file_time::read_modified_time(&source_path);
+    fs::copy(&source_path, &file_target).map_err(|error| {
         format!(
             "复制会话文件到废纸篓失败 ({} -> {}): {}",
-            snapshot.rollout_path.display(),
+            source_path.display(),
             file_target.display(),
             error
         )
     })?;
+    if segments.is_some() && rollout_session_id(&file_target)?.as_ref() != Some(&snapshot.id) {
+        return Err(format!("备份与会话 {} 不匹配，未执行删除", snapshot.id));
+    }
     modules::codex_session_file_time::restore_modified_time(&file_target, modified_at)
 }
 
@@ -2553,37 +2886,6 @@ fn session_index_title(entry: &JsonValue) -> Option<String> {
         .find_map(|value| value.as_str().map(str::trim))
         .filter(|value| !value.is_empty())
         .map(str::to_string)
-}
-
-fn parse_session_index_updated_at_seconds(entry: &JsonValue) -> Option<i64> {
-    [
-        "updated_at",
-        "updatedAt",
-        "last_updated_at",
-        "lastUpdatedAt",
-    ]
-    .iter()
-    .filter_map(|key| entry.get(*key))
-    .find_map(parse_json_timestamp_seconds)
-}
-
-fn resolve_thread_snapshot_updated_at_seconds(
-    session_index_entry: Option<&JsonValue>,
-    rollout_path: &Path,
-) -> Option<i64> {
-    let indexed = session_index_entry.and_then(parse_session_index_updated_at_seconds);
-    let activity = rollout_file_activity_seconds(rollout_path);
-    let resolved = match (indexed, activity) {
-        (Some(indexed), Some(activity))
-            if indexed.abs_diff(activity) > SESSION_INDEX_ACTIVITY_DRIFT_SECONDS as u64 =>
-        {
-            Some(activity)
-        }
-        (Some(indexed), _) => Some(indexed),
-        (None, Some(activity)) => Some(activity),
-        (None, None) => None,
-    };
-    resolved.or_else(|| rollout_file_modified_seconds(rollout_path))
 }
 
 fn rollout_file_activity_seconds(path: &Path) -> Option<i64> {
@@ -2728,10 +3030,17 @@ fn load_trash_entries() -> Result<Vec<TrashedSessionEntry>, String> {
 }
 
 fn load_trash_entries_from_roots(roots: &[TrashRoot]) -> Result<Vec<TrashedSessionEntry>, String> {
+    read_trash_entries(roots, false)
+}
+
+fn read_trash_entries(
+    roots: &[TrashRoot],
+    preview_only: bool,
+) -> Result<Vec<TrashedSessionEntry>, String> {
     let mut entries = Vec::new();
 
     for root in roots {
-        let mut root_entries = match load_trash_entries_from_root(root) {
+        let mut root_entries = match load_trash_entries_from_root(root, preview_only) {
             Ok(root_entries) => root_entries,
             Err(error) if root.optional => {
                 modules::logger::log_warn(&format!(
@@ -2756,9 +3065,13 @@ fn load_trash_entries_from_roots(roots: &[TrashRoot]) -> Result<Vec<TrashedSessi
     Ok(entries)
 }
 
-fn load_trash_entries_from_root(root: &TrashRoot) -> Result<Vec<TrashedSessionEntry>, String> {
+fn load_trash_entries_from_root(
+    root: &TrashRoot,
+    preview_only: bool,
+) -> Result<Vec<TrashedSessionEntry>, String> {
     let root = &root.path;
-    if !root.exists() {
+    // Batch and entry traversal already uses DirEntry::file_type without following links.
+    if (preview_only && root.is_symlink()) || !root.exists() {
         return Ok(Vec::new());
     }
 
@@ -2808,7 +3121,7 @@ fn load_trash_entries_from_root(root: &TrashRoot) -> Result<Vec<TrashedSessionEn
             }
 
             let manifest_path = entry_path.join("manifest.json");
-            if !manifest_path.exists() {
+            if (preview_only && manifest_path.is_symlink()) || !manifest_path.exists() {
                 continue;
             }
             let manifest_content = fs::read_to_string(&manifest_path).map_err(|error| {
@@ -2818,7 +3131,12 @@ fn load_trash_entries_from_root(root: &TrashRoot) -> Result<Vec<TrashedSessionEn
                     error
                 )
             })?;
-            let manifest = serde_json::from_str::<TrashedSessionManifest>(&manifest_content)
+            let raw: JsonValue = serde_json::from_str(&manifest_content)
+                .map_err(|e| format!("解析废纸篓清单失败: {e}"))?;
+            if raw.get("deletionPending").and_then(JsonValue::as_bool) == Some(true) {
+                continue;
+            }
+            let mut manifest = serde_json::from_str::<TrashedSessionManifest>(&manifest_content)
                 .map_err(|error| {
                     format!(
                         "解析会话废纸篓清单失败 ({}): {}",
@@ -2829,6 +3147,10 @@ fn load_trash_entries_from_root(root: &TrashRoot) -> Result<Vec<TrashedSessionEn
             let trashed_rollout_path = entry_path
                 .join("files")
                 .join(PathBuf::from(&manifest.relative_rollout_path));
+            // Preview verifies the selected backup's containment before opening any rollout.
+            if !preview_only {
+                hydrate_trash_relation(&mut manifest, &trashed_rollout_path)?;
+            }
             entries.push(TrashedSessionEntry {
                 entry_dir: entry_path,
                 manifest,
@@ -2838,6 +3160,25 @@ fn load_trash_entries_from_root(root: &TrashRoot) -> Result<Vec<TrashedSessionEn
     }
 
     Ok(entries)
+}
+
+fn hydrate_trash_relation(
+    manifest: &mut TrashedSessionManifest,
+    trashed_rollout_path: &Path,
+) -> Result<(), String> {
+    if (manifest.parent_thread_id.is_none() || manifest.session_kind.is_none())
+        && trashed_rollout_path.is_file()
+    {
+        if let Some(meta) = read_rollout_session_meta(trashed_rollout_path)? {
+            if manifest.parent_thread_id.is_none() {
+                manifest.parent_thread_id = parent_thread_id(&meta);
+            }
+            if manifest.session_kind.is_none() {
+                manifest.session_kind = Some(classify_session_kind(&meta));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[path = "codex_session_restore_publish.rs"]
@@ -3020,3 +3361,7 @@ fn cleanup_empty_trash_ancestors(entry_dir: &Path) {
         current = dir.parent();
     }
 }
+
+#[cfg(test)]
+#[path = "codex_session_manager_tests.rs"]
+mod tests;

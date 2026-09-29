@@ -58,7 +58,7 @@ export function CodexSshSyncSettingsControl({
     }
   };
 
-  const hintText = selectedServers.length > 1
+  const hintText = selectedServers.length > 1 || (enabled && !selectedServer.username)
     ? t('codex.ssh.syncSwitchActiveMultiple', '已启用 · {{count}} 台服务器', { count: selectedServers.length })
     : enabled && selectedServer
     ? t('codex.ssh.syncSwitchActive', '已启用 · {{name}}（{{user}}@{{host}}）', {
