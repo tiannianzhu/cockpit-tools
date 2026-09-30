@@ -68,3 +68,7 @@ include!("codex_local_access_http.rs");
 
 include!("codex_local_access_multi_agent_settings.rs");
 include!("codex_local_access_native_multi_agent.rs");
+
+#[cfg(test)]
+#[path = "codex_local_access_session_pricing_tests.rs"]
+mod session_pricing_tests;
