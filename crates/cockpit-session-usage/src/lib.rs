@@ -42,7 +42,6 @@ const DEFAULT_INSTANCE_ID: &str = "__default__";
 const DEFAULT_INSTANCE_NAME: &str = "默认实例";
 const REQUEST_ID_PREFIX: &str = "codex_session:thread-v1";
 const SEGMENT_REQUEST_ID_PREFIX: &str = "codex_session:thread-v2";
-const LONG_CONTEXT_THRESHOLD_TOKENS: u64 = 272_000;
 const USAGE_PARSER_VERSION: i64 = 5;
 const INSERT_BATCH_SIZE: usize = 32;
 const BATCH_BYTES: u64 = 2 * 1024 * 1024;
@@ -458,16 +457,8 @@ impl SessionUsageStore {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let has_tier: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_usage_events') WHERE name = 'service_tier')",
-                [], |row| row.get(0),
-            )
+        let has_tier = ensure_pricing_columns(&tx, SESSION_USAGE_ROLLUP.source, "session_usage_v2")
             .map_err(|error| error.to_string())?;
-        if !has_tier {
-            tx.execute_batch("ALTER TABLE session_usage_events ADD COLUMN service_tier TEXT;")
-                .map_err(|error| error.to_string())?;
-        }
         if !has_tier || get_meta_i64(&tx, "usage_parser_version") != Some(USAGE_PARSER_VERSION) {
             // Reparse after parser changes. Keep old project metadata attached
             // to published usage while resetting the file cursors.
@@ -479,9 +470,6 @@ impl SessionUsageStore {
             set_meta(&tx, "usage_parser_version", &USAGE_PARSER_VERSION.to_string())?;
         }
         tx.commit().map_err(|error| error.to_string())?;
-        if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo('session_usage_events') WHERE name='context_band')", [], |r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
-            conn.execute_batch("ALTER TABLE session_usage_events ADD COLUMN context_band TEXT GENERATED ALWAYS AS (CASE WHEN input_tokens>272000 THEN 'long' ELSE 'short' END) VIRTUAL;").map_err(|e|e.to_string())?;
-        }
         ensure_rewrite_schema(conn)?;
         ensure_group_schema(conn)?;
         ensure_usage_projects(conn)?;
@@ -838,7 +826,7 @@ fn query_pricing_breakdown(
         "SELECT {key_column}, model, service_tier, MAX(context_input_tokens),
                 SUM(input_tokens), SUM(cached_input_tokens), SUM(output_tokens), SUM(request_count)
          FROM ({source}) {where_sql}
-         GROUP BY {key_column}, model, service_tier, context_band
+         GROUP BY {key_column}, model, service_tier, pricing_band
          ORDER BY {key_column}, model, service_tier, MAX(context_input_tokens)"
     );
     let mut stmt = conn.prepare(&sql).map_err(|error| error.to_string())?;
@@ -2313,7 +2301,7 @@ mod tests {
 
     const RAW_USAGE_FIXTURE_SOURCE: &str =
         "SELECT *, 'Fixture' AS instance_name, 1 AS request_count, input_tokens AS context_input_tokens,
-                CASE WHEN input_tokens>272000 THEN 'long' ELSE 'short' END AS context_band
+                CASE WHEN input_tokens>272000 THEN 2 WHEN input_tokens>=200000 THEN 1 ELSE 0 END AS pricing_band
          FROM session_usage_events";
 
     fn daily_cost_connection() -> Connection {
@@ -2340,7 +2328,7 @@ mod tests {
         } else {
             1.0
         };
-        let context = if usage.context_input_tokens > LONG_CONTEXT_THRESHOLD_TOKENS {
+        let context = if usage.context_input_tokens > 272_000 {
             3.0
         } else {
             1.0
@@ -2602,7 +2590,7 @@ mod tests {
         assert_eq!(store.sync(false, &instances).unwrap().imported, 1);
         let conn = store.open_conn().unwrap();
         // Reconstruct the pre-tier cache, including the absence of newer projections.
-        drop_session_rollup(&conn);
+        drop_session_rollup(&conn, SESSION_USAGE_ROLLUP.prefix).unwrap();
         conn.execute_batch("ALTER TABLE session_usage_events DROP COLUMN service_tier;").unwrap();
         drop(conn);
 

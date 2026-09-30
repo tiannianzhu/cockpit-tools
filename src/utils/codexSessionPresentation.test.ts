@@ -1,8 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildGroups, buildSessionTrees, flattenSessionTrees, resolveGroupLabel } from './codexSessionPresentation';
+import { buildGroups, buildSessionTrees, flattenSessionTrees, formatTokenStats, resolveGroupLabel } from './codexSessionPresentation';
 import { filterCodexSessionsByArchive, filterCodexSessionsByKind } from './codexSessionFilters';
 import type { CodexSessionRecord } from '../types/codex';
+
+test('session token labels use the report units and preserve total-only and empty states', () => {
+  const stats = { sessionId: 's', inputTokens: 1_250_000, outputTokens: 12_000, totalTokens: 1_262_000 };
+  assert.equal(formatTokenStats(stats, 'zh-CN'), '125.0 万 / 1.2 万 tokens');
+  assert.equal(formatTokenStats(stats, 'en'), '1.25M / 12.0K tokens');
+  const empty = { sessionId: 's', inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  assert.equal(formatTokenStats({ ...empty, totalTokens: 25_000 }, 'zh-TW'), '2.5 萬 tokens');
+  assert.equal(formatTokenStats({ ...empty, outputTokens: 15 }, 'en'), '0 / 15 tokens');
+  assert.equal(formatTokenStats(empty, 'en'), '');
+  assert.equal(formatTokenStats(undefined, 'en'), '');
+});
 
 const record = (sessionId: string, cwd: string, updatedAt: number, sessionKind = 'conversation', archived = false): CodexSessionRecord => ({
   sessionId, cwd, updatedAt, sessionKind, archived, title: sessionId, locationCount: 1, locations: [],

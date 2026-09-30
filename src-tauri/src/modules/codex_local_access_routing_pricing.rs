@@ -1226,8 +1226,8 @@ const LOCAL_ONLY_MODEL_PRICES: &[CodexLocalAccessPriceBookEntry] = &[
     CodexLocalAccessPriceBookEntry {
         model_id: "codex-auto-review",
         session_long_context: true,
-        standard: codex_price(5.0, 0.5, 30.0),
-        priority: Some(codex_price(10.0, 1.0, 60.0)),
+        standard: codex_price(0.0, 0.0, 0.0),
+        priority: Some(codex_price(0.0, 0.0, 0.0)),
     },
     // https://docs.x.ai/developers/pricing — global token rates; >=200k doubles all rates.
     CodexLocalAccessPriceBookEntry {
@@ -1732,7 +1732,7 @@ fn normalize_model_pricings(
     let mut normalized = Vec::new();
     for pricing in model_pricings {
         let model_id = pricing.model_id.trim().to_string();
-        if model_id.is_empty() {
+        if model_id.is_empty() || is_codex_internal_model(&model_id) {
             continue;
         }
         let key = model_id.to_ascii_lowercase();
@@ -1862,14 +1862,20 @@ fn optional_price_matches_legacy(value: Option<f64>, expected: f64) -> bool {
 /// Former built-in rates that should follow the new book going forward.
 /// Custom overrides that are not these snapshots are kept.
 fn is_superseded_default_56_pricing(pricing: &CodexLocalAccessModelPricing) -> bool {
-    if pricing.standard_long_price_override || pricing.fast_long_override.is_some() || pricing.ultrafast_long_override.is_some() {
+    if pricing.standard_long_price_override
+        || pricing.fast_long_override.is_some()
+        || pricing.ultrafast_long_override.is_some()
+        || pricing
+            .long_context_threshold_tokens
+            .is_some_and(|n| n != CODEX_LOCAL_ACCESS_LONG_CONTEXT_THRESHOLD_TOKENS)
+    {
         return false;
     }
     let model_id = normalize_known_openai_codex_model(&pricing.model_id)
         .unwrap_or_else(|| pricing.model_id.trim().to_ascii_lowercase());
     let (input, cached, output, priority_input, priority_cached, priority_output) =
         match model_id.as_str() {
-            "gpt-5.6" | "gpt-5.6-sol" => (5.0, 0.5, 30.0, 10.0, 1.0, 60.0),
+            "gpt-5.5" | "gpt-5.6" | "gpt-5.6-sol" => (5.0, 0.5, 30.0, 10.0, 1.0, 60.0),
             "gpt-5.6-terra" => (2.5, 0.25, 15.0, 5.0, 0.5, 30.0),
             "gpt-5.6-luna" => (1.0, 0.1, 6.0, 2.0, 0.2, 12.0),
             _ => return false,
@@ -2041,6 +2047,10 @@ fn resolve_base_model_pricing_at(
     model_id: &str,
     timestamp_ms: i64,
 ) -> Option<CodexLocalAccessModelPricing> {
+    // Internal reviews remain free even when a collection has old custom rates.
+    if is_codex_internal_model(model_id) {
+        return price_book_entry_for_model(model_id).map(price_book_entry_to_model_pricing);
+    }
     if let Some(collection) = collection {
         if let Some(custom) = find_custom_model_pricing(collection, model_id) {
             return Some(custom.clone());
@@ -2167,6 +2177,58 @@ pub fn estimate_known_model_token_cost_usd(
         output_tokens,
         cached_input_tokens,
         &pricing,
+    ))
+}
+
+/// Estimate session usage using the OpenAI API rate for each request's service tier.
+/// `context_input_tokens` is the largest single-request prompt in the group and
+/// controls long-context pricing; grouped token counts are used only for cost.
+pub fn try_estimate_model_token_cost_usd_for_service_tier(
+    model: &str,
+    service_tier: Option<&str>,
+    context_input_tokens: u64,
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    output_tokens: u64,
+) -> Option<f64> {
+    // Local accounting policy treats all auto-review sessions as free, regardless of tier.
+    if is_codex_internal_model(model) {
+        return Some(0.0);
+    }
+    let tier = match service_tier.filter(|tier| !tier.trim().is_empty()) {
+        Some(tier) => Some(normalize_proxy_service_tier(tier)?),
+        None => None,
+    };
+
+    let timestamp_ms = now_ms();
+    let usage = UsageCapture {
+        input_tokens: context_input_tokens,
+        ..Default::default()
+    };
+    let price_for = |tier| {
+        resolve_effective_model_pricing_at(None, Some(model), Some(&usage), tier, timestamp_ms)
+    };
+    let mut selected = price_for(tier)?;
+    if tier == Some("priority") && !is_grok_47_pricing_model(model) {
+        if !pricing_has_explicit_priority_rates(&selected) {
+            return None;
+        }
+        if should_apply_session_long_context(model, &selected, Some(&usage)) {
+            match selected.model_id.as_str() {
+                // OpenAI processes long GPT-5.4 Fast prompts at Standard rates.
+                "gpt-5.4" => selected = price_for(None)?,
+                // No published Fast long-context rate or documented fallback.
+                "gpt-5.5" => return None,
+                _ => {}
+            }
+        }
+    }
+
+    Some(calculate_usage_cost_usd_from_tokens(
+        input_tokens,
+        output_tokens,
+        cached_input_tokens,
+        &selected,
     ))
 }
 

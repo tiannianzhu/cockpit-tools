@@ -30,7 +30,7 @@ impl SessionUsageStore {
         let mut staged = Connection::open("").map_err(|error| error.to_string())?;
         Self::initialize_schema(&mut staged)?;
         staged
-            .execute("UPDATE session_usage_v2_state SET complete=1 WHERE id=1", [])
+            .execute("UPDATE session_usage_v3_state SET complete=1 WHERE id=1", [])
             .map_err(|error| error.to_string())?;
         set_meta(&staged, CURSOR_INDEX_DONE, "1")?;
         set_meta(&staged, PROJECT_BACKFILL_COMPLETE, "1")?;
