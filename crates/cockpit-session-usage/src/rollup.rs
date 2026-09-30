@@ -1,6 +1,6 @@
 const SESSION_USAGE_ROLLUP: usage_rollup::Rollup = usage_rollup::Rollup {
     source: "session_usage_events",
-    prefix: "session_usage_v2",
+    prefix: "session_usage_v3",
     width: 60,
     dimensions: &[
         "instance_id",
@@ -9,7 +9,7 @@ const SESSION_USAGE_ROLLUP: usage_rollup::Rollup = usage_rollup::Rollup {
         "file_path",
         "session_id",
         "service_tier",
-        "context_band",
+        "pricing_band",
     ],
     metrics: &[
         usage_rollup::Metric {
@@ -35,21 +35,48 @@ const SESSION_USAGE_ROLLUP: usage_rollup::Rollup = usage_rollup::Rollup {
     ],
 };
 
-#[cfg(test)]
-fn drop_session_rollup(conn: &Connection) {
-    let mut stmt=conn.prepare("SELECT type,name FROM sqlite_master WHERE name LIKE 'session_usage_v2_%' ORDER BY type DESC").unwrap();
-    let entries = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    drop(stmt);
-    for (kind, name) in entries {
-        if kind == "trigger" || kind == "table" {
-            conn.execute_batch(&format!("DROP {kind} IF EXISTS {name}"))
-                .unwrap();
-        }
+// The desktop chooses model-specific rates. Keep requests on opposite sides
+// of either rate boundary separate, including for aliases and remote reports.
+fn ensure_pricing_columns(
+    conn: &Connection,
+    source: &str,
+    old_prefix: &str,
+) -> rusqlite::Result<bool> {
+    let has_column = |name: &str| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1) WHERE name=?2)",
+            [source, name],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    let had_tier = has_column("service_tier")?;
+    if !had_tier {
+        conn.execute_batch(&format!("ALTER TABLE {source} ADD COLUMN service_tier TEXT"))?;
     }
+    if !has_column("pricing_band")? {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {source} ADD COLUMN pricing_band INTEGER GENERATED ALWAYS AS (
+                CASE WHEN input_tokens > 272000 THEN 2
+                     WHEN input_tokens >= 200000 THEN 1 ELSE 0 END
+             ) VIRTUAL"
+        ))?;
+        // v2 merged requests across the Grok threshold. Only discard derived
+        // data. Reports read original events until incremental backfill finishes.
+        drop_session_rollup(conn, old_prefix)?;
+    }
+    Ok(had_tier)
+}
+
+fn drop_session_rollup(conn: &Connection, prefix: &str) -> rusqlite::Result<()> {
+    conn.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS {prefix}_insert;
+         DROP TRIGGER IF EXISTS {prefix}_before_update;
+         DROP TRIGGER IF EXISTS {prefix}_after_update;
+         DROP TRIGGER IF EXISTS {prefix}_delete;
+         DROP TABLE IF EXISTS {prefix}_members;
+         DROP TABLE IF EXISTS {prefix}_buckets;
+         DROP TABLE IF EXISTS {prefix}_state;"
+    ))
 }
 
 #[derive(Clone)]
@@ -67,7 +94,7 @@ struct BreakdownBucket {
     amounts: CodexSessionUsageTotals,
     label: String,
     pricing:
-        std::collections::BTreeMap<(String, Option<String>, bool), CodexSessionUsagePricingGroup>,
+        std::collections::BTreeMap<(String, Option<String>, u8), CodexSessionUsagePricingGroup>,
 }
 
 fn add_usage_amounts(
@@ -91,6 +118,7 @@ impl BreakdownBucket {
         model: Option<&str>,
         usage: &CodexSessionUsagePricingGroup,
         requests: u64,
+        band: u8,
     ) {
         if label > self.label.as_str() {
             self.label = label.to_owned();
@@ -100,11 +128,7 @@ impl BreakdownBucket {
             let service_tier = usage.service_tier.clone();
             let price = self
                 .pricing
-                .entry((
-                    model.to_owned(),
-                    service_tier.clone(),
-                    usage.context_input_tokens > LONG_CONTEXT_THRESHOLD_TOKENS,
-                ))
+                .entry((model.to_owned(), service_tier.clone(), band))
                 .or_insert_with(|| CodexSessionUsagePricingGroup {
                     model: Some(model.to_owned()),
                     service_tier,
@@ -170,9 +194,9 @@ fn query_usage_breakdowns(
         "SELECT CASE WHEN timestamp<=0 THEN '' ELSE COALESCE(date(timestamp,'unixepoch','localtime'),'') END AS day,
                 {hour} AS hour_bucket, instance_id, MAX(instance_name), model, service_tier,
                 MAX(context_input_tokens), SUM(input_tokens), SUM(cached_input_tokens),
-                SUM(output_tokens), SUM(request_count), {project}
+                SUM(output_tokens), SUM(request_count), {project}, CAST(pricing_band AS INTEGER)
          FROM ({source}) {where_sql}
-         GROUP BY day{hour_group}, instance_id, model, service_tier, context_band{project_group}"
+         GROUP BY day{hour_group}, instance_id, model, service_tier, pricing_band{project_group}"
     );
     let mut statement = conn.prepare(&sql).map_err(|error| error.to_string())?;
     let mut rows = statement
@@ -206,38 +230,40 @@ fn query_usage_breakdowns(
                 row.get::<_, i64>(10)?.max(0) as u64,
                 row.get::<_, String>(11)?,
                 row.get::<_, String>(12)?,
+                row.get::<_, u8>(13)?,
             ))
         };
-        let (day, hour, instance, name, model, usage, requests, project, path) =
+        let (day, hour, instance, name, model, usage, requests, project, path, band) =
             read().map_err(|error| error.to_string())?;
         let priced = Some(model.as_str());
         add_usage_amounts(&mut totals, &usage, requests);
         by_model
             .entry(model.clone())
             .or_default()
-            .add(&model, priced, &usage, requests);
+            .add(&model, priced, &usage, requests, band);
         by_instance.entry(instance).or_default().add(
             &name,
             priced.filter(|_| include_projects),
             &usage,
             requests,
+            band,
         );
         if include_projects {
             by_project
                 .entry(project)
                 .or_default()
-                .add(&path, priced, &usage, requests);
+                .add(&path, priced, &usage, requests, band);
         }
 
         by_day
             .entry(day.clone())
             .or_default()
-            .add(&day, priced, &usage, requests);
+            .add(&day, priced, &usage, requests, band);
         if include_hour && hour > 0 {
             by_hour
                 .entry(hour)
                 .or_default()
-                .add("", priced, &usage, requests);
+                .add("", priced, &usage, requests, band);
         }
     }
     let mut by_model = by_model

@@ -2,7 +2,7 @@
 // replacement parser reaches EOF. Backup and removal both use bounded batches.
 const SESSION_REWRITE_ROLLUP: usage_rollup::Rollup = usage_rollup::Rollup {
     source: "session_rewrite_events",
-    prefix: "session_rewrite_v2",
+    prefix: "session_rewrite_v3",
     width: 60,
     dimensions: SESSION_USAGE_ROLLUP.dimensions,
     metrics: SESSION_USAGE_ROLLUP.metrics,
@@ -13,25 +13,11 @@ fn ensure_rewrite_schema(conn: &mut Connection) -> Result<(), String> {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS session_rewrite_state(file_path TEXT PRIMARY KEY,cursor INTEGER NOT NULL DEFAULT 0,phase INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS session_rewrite_events(request_id TEXT PRIMARY KEY,instance_id TEXT NOT NULL,instance_name TEXT NOT NULL,session_id TEXT NOT NULL,model TEXT NOT NULL,service_tier TEXT,timestamp INTEGER NOT NULL,input_tokens INTEGER NOT NULL,cached_input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,file_path TEXT NOT NULL,context_band TEXT GENERATED ALWAYS AS (CASE WHEN input_tokens>272000 THEN 'long' ELSE 'short' END) VIRTUAL);
+        CREATE TABLE IF NOT EXISTS session_rewrite_events(request_id TEXT PRIMARY KEY,instance_id TEXT NOT NULL,instance_name TEXT NOT NULL,session_id TEXT NOT NULL,model TEXT NOT NULL,service_tier TEXT,timestamp INTEGER NOT NULL,input_tokens INTEGER NOT NULL,cached_input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,file_path TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_rewrite_file ON session_rewrite_events(file_path);
         CREATE INDEX IF NOT EXISTS idx_rewrite_time ON session_rewrite_events(timestamp);").map_err(|e|e.to_string())?;
-    let columns = [
-        ("service_tier", "ALTER TABLE session_rewrite_events ADD COLUMN service_tier TEXT"),
-        ("context_band", "ALTER TABLE session_rewrite_events ADD COLUMN context_band TEXT GENERATED ALWAYS AS (CASE WHEN input_tokens>272000 THEN 'long' ELSE 'short' END) VIRTUAL"),
-    ];
-    for (column, alter) in columns {
-        let exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo('session_rewrite_events') WHERE name=?1)",
-                [column],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        if !exists {
-            tx.execute_batch(alter).map_err(|error| error.to_string())?;
-        }
-    }
+    ensure_pricing_columns(&tx, SESSION_REWRITE_ROLLUP.source, "session_rewrite_v2")
+        .map_err(|error| error.to_string())?;
     tx.commit().map_err(|error| error.to_string())?;
     SESSION_REWRITE_ROLLUP
         .ensure_with_max(conn, Some("context_input_tokens"))
@@ -39,7 +25,7 @@ fn ensure_rewrite_schema(conn: &mut Connection) -> Result<(), String> {
     // A fresh backup table is covered by its triggers. Existing backups stay
     // visible through the report's source-row fallback until backfill finishes.
     conn.execute(
-        "UPDATE session_rewrite_v2_state SET complete=1 WHERE id=1 AND complete=0
+        "UPDATE session_rewrite_v3_state SET complete=1 WHERE id=1 AND complete=0
          AND NOT EXISTS(SELECT 1 FROM session_rewrite_events)",
         [],
     )

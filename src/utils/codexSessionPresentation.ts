@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next';
 import type { CodexSessionRecord, CodexSessionTokenStats, CodexSessionTrashSummary } from '../types/codex';
+import { formatSessionUsageTokensShort } from './codexSessionUsageFormat';
 import { buildSessionGroups, resolveGroupLabel as resolveDirectoryLabel, type SessionGroup as DirectorySessionGroup } from './sessionHelpers';
 
 export type SessionTree = CodexSessionRecord & { children?: SessionTree[] };
@@ -55,32 +56,13 @@ export function formatBytes(value: number): string {
   return `${value} B`;
 }
 
-export function formatLargeNumber(value: number): string {
-  if (value >= 1_000_000) {
-    return `${(value / 1_000_000).toFixed(1)}M`;
-  }
-  if (value >= 1_000) {
-    return `${(value / 1_000).toFixed(1)}K`;
-  }
-  return value.toLocaleString();
-}
-
-
-export function formatTokenStats(stats?: CodexSessionTokenStats): string {
-  if (!stats) {
-    return '';
-  }
-  const input = stats.inputTokens ?? 0;
-  const output = stats.outputTokens ?? 0;
-  const total = stats.totalTokens ?? 0;
+export function formatTokenStats(stats: CodexSessionTokenStats | undefined, lang: string): string {
+  if (!stats) return '';
+  const { inputTokens: input, outputTokens: output, totalTokens: total } = stats;
+  const format = (value: number) => formatSessionUsageTokensShort(value, lang);
   // #1510: when only total is available, show total-only instead of 0/0.
-  if (input === 0 && output === 0) {
-    if (total > 0) {
-      return `${formatLargeNumber(total)} tokens`;
-    }
-    return '';
-  }
-  return `${formatLargeNumber(input)} / ${formatLargeNumber(output)} tokens`;
+  if (!input && !output) return total > 0 ? `${format(total)} tokens` : '';
+  return `${format(input)} / ${format(output)} tokens`;
 }
 
 

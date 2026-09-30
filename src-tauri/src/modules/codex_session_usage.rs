@@ -125,8 +125,10 @@ fn price_usage(
     model: &str,
     usage: &cockpit_session_usage::CodexSessionUsagePricingGroup,
 ) -> Option<f64> {
-    crate::modules::codex_local_access::estimate_known_model_token_cost_usd(
+    crate::modules::codex_local_access::try_estimate_model_token_cost_usd_for_service_tier(
         model,
+        usage.service_tier.as_deref(),
+        usage.context_input_tokens,
         usage.input_tokens,
         usage.cached_input_tokens,
         usage.output_tokens,
