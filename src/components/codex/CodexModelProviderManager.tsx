@@ -387,13 +387,14 @@ interface ProviderFormState {
   newUsageApiKey: string;
 }
 
-interface EditingApiKeyState {
+type EditingApiKeyState = {
   providerId: string;
   apiKeyId: string;
-  originalApiKey: string;
-  apiKey: string;
   name: string;
-}
+} & (
+  | { mode: "rename"; apiKey?: never }
+  | { mode: "credentials"; originalApiKey: string; apiKey: string }
+);
 
 const EMPTY_FORM: ProviderFormState = {
   providerId: null,
@@ -2510,7 +2511,7 @@ export function useCodexModelProviderManagerController({
   );
 
   const handleSaveApiKeyEdit = useCallback(async () => {
-    if (!editingApiKey || saving) return;
+    if (editingApiKey?.mode !== "credentials" || saving) return;
     const provider = providers.find((item) => item.id === editingApiKey.providerId);
     if (!provider) return;
 
@@ -2591,11 +2592,10 @@ export function useCodexModelProviderManagerController({
 
   const handleRenameApiKey = useCallback(
     async (provider: CodexModelProvider, apiKey: CodexModelProviderApiKey) => {
-      const next = window.prompt(
-        t("codex.modelProviders.renameApiKeyPrompt", "重命名 API Key"),
-        apiKey.name || "",
-      );
-      if (next === null) return;
+      if (editingApiKey?.mode !== "rename" || saving) return;
+      const next = editingApiKey.name.trim();
+      setFormError(null);
+      setSaving(true);
       try {
         const previousName = apiKey.name;
         await renameApiKeyOnCodexModelProvider(provider.id, apiKey.id, next);
@@ -2611,33 +2611,38 @@ export function useCodexModelProviderManagerController({
               previousName,
             ),
         );
-        if (accountsToRename.length > 0) {
-          await Promise.all(
-            accountsToRename.map((account) =>
-              updateCodexAccountName(account.id, nextName),
-            ),
-          );
+        const results = await Promise.allSettled(
+          accountsToRename.map((account) => updateCodexAccountName(account.id, nextName)),
+        );
+        if (results.some((result) => result.status === "fulfilled")) {
           await emitAccountsChanged({
             platformId: "codex",
             reason: "provider-api-key-rename",
           });
         }
-        await reloadProviders();
-        setNotice({
-          tone: "success",
-          text: t("codex.modelProviders.renameApiKeySuccess", "API Key 已重命名"),
-        });
+        await reloadProviders(false);
+        setEditingApiKey(null);
+        const text = t("codex.modelProviders.renameApiKeySuccess", "API Key 已重命名");
+        const failed = results.find((result) => result.status === "rejected");
+        if (failed) {
+          const account = t("common.shared.columns.account", "账号");
+          const reason = t("codex.apiKey.renameFailed", "重命名失败");
+          setFormError(`${text}\n${account} · ${reason} (${parseServiceError(failed.reason)})`);
+          return;
+        }
+        setNotice({ tone: "success", text });
       } catch (err) {
-        setNotice({
-          tone: "error",
-          text: t("codex.modelProviders.renameApiKeyFailed", {
+        setFormError(
+          t("codex.modelProviders.renameApiKeyFailed", {
             defaultValue: "重命名 API Key 失败：{{error}}",
             error: parseServiceError(err),
           }),
-        });
+        );
+      } finally {
+        setSaving(false);
       }
     },
-    [accounts, parseServiceError, providers, reloadProviders, t],
+    [accounts, editingApiKey, parseServiceError, providers, reloadProviders, saving, t],
   );
 
   const handleBatchDeleteProviders = useCallback(async () => {
@@ -3707,6 +3712,7 @@ export function useCodexModelProviderManagerController({
     setBatchTestSearchQuery,
     setBatchTestStep,
     setEditingApiKey,
+    setFormError,
     setExistingApiKeySearchQuery,
     setInstancePickerProviderId,
     setNotice,

@@ -17,10 +17,10 @@ import { canConfigureCodexProviderVision } from "../../utils/codexProviderGatewa
 import type { useCodexModelProviderManagerController } from './CodexModelProviderManager';
 
 type Props = Pick<ReturnType<typeof useCodexModelProviderManagerController>,
-  'accountEditor' | 'setAccountEditor' | 'accounts' | 'providers' | 'editorModelKeyId' | 'selectEditorModelKey' | 'selectAccountEditorProvider' | 'maskAccountText' | 'closeModal' | 'currentEditingProvider' | 'editingApiKey' | 'existingApiKeySearchQuery' | 'form' | 'formError' | 'handleDeleteApiKey' | 'handleSaveApiKeyEdit' | 'handleSaveProvider' | 'handleSelectPresetEndpoint' | 'handleSelectProviderPreset' | 'handleSelectSponsorTemplate' | 'maskApiKey' | 'mutateForm' | 'parseModelCatalogText' | 'previewPaths' | 'resolveEnableModePreferenceForWireApi' | 'saving' | 'selectedPreset' | 'selectedPresetId' | 'selectedSponsorTemplate' | 'selectedSponsorTemplateId' | 'setEditingApiKey' | 'setExistingApiKeySearchQuery' | 'showModal' | 'sponsorProviderTemplates' | 't'>;
+  'accountEditor' | 'setAccountEditor' | 'accounts' | 'providers' | 'editorModelKeyId' | 'selectEditorModelKey' | 'selectAccountEditorProvider' | 'maskAccountText' | 'closeModal' | 'currentEditingProvider' | 'editingApiKey' | 'existingApiKeySearchQuery' | 'form' | 'formError' | 'handleDeleteApiKey' | 'handleRenameApiKey' | 'handleSaveApiKeyEdit' | 'handleSaveProvider' | 'handleSelectPresetEndpoint' | 'handleSelectProviderPreset' | 'handleSelectSponsorTemplate' | 'maskApiKey' | 'mutateForm' | 'parseModelCatalogText' | 'previewPaths' | 'resolveEnableModePreferenceForWireApi' | 'saving' | 'selectedPreset' | 'selectedPresetId' | 'selectedSponsorTemplate' | 'selectedSponsorTemplateId' | 'setEditingApiKey' | 'setFormError' | 'setNotice' | 'setExistingApiKeySearchQuery' | 'showModal' | 'sponsorProviderTemplates' | 't'>;
 
 export function CodexModelProviderEditor(props: Props) {
-  const { accountEditor, setAccountEditor, accounts, providers, editorModelKeyId, selectEditorModelKey, selectAccountEditorProvider, maskAccountText, closeModal, currentEditingProvider, editingApiKey, existingApiKeySearchQuery, form, formError, handleDeleteApiKey, handleSaveApiKeyEdit, handleSaveProvider, handleSelectPresetEndpoint, handleSelectProviderPreset, handleSelectSponsorTemplate, maskApiKey, mutateForm, parseModelCatalogText, previewPaths, resolveEnableModePreferenceForWireApi, saving, selectedPreset, selectedPresetId, selectedSponsorTemplate, selectedSponsorTemplateId, setEditingApiKey, setExistingApiKeySearchQuery, showModal, sponsorProviderTemplates, t } = props;
+  const { accountEditor, setAccountEditor, accounts, providers, editorModelKeyId, selectEditorModelKey, selectAccountEditorProvider, maskAccountText, closeModal, currentEditingProvider, editingApiKey, existingApiKeySearchQuery, form, formError, handleDeleteApiKey, handleRenameApiKey, handleSaveApiKeyEdit, handleSaveProvider, handleSelectPresetEndpoint, handleSelectProviderPreset, handleSelectSponsorTemplate, maskApiKey, mutateForm, parseModelCatalogText, previewPaths, resolveEnableModePreferenceForWireApi, saving, selectedPreset, selectedPresetId, selectedSponsorTemplate, selectedSponsorTemplateId, setEditingApiKey, setFormError, setNotice, setExistingApiKeySearchQuery, showModal, sponsorProviderTemplates, t } = props;
   useModalScrollLock(showModal);
   const [apiKeyVisible, setApiKeyVisible] = useState(false);
   const [apiKeyCopied, setApiKeyCopied] = useState(false);
@@ -35,7 +35,7 @@ export function CodexModelProviderEditor(props: Props) {
     return () => { copyVersion.current++; };
   }, [showModal, editingApiKey?.providerId, editingApiKey?.apiKeyId, editingApiKey?.apiKey, saving, copyError.clear]);
   const copyEditingApiKey = async () => {
-    if (!editingApiKey) return;
+    if (editingApiKey?.mode !== "credentials") return;
     const version = ++copyVersion.current;
     copyError.clear();
     setApiKeyCopied(false);
@@ -631,14 +631,30 @@ export function CodexModelProviderEditor(props: Props) {
                           const isEditing = editingApiKey?.apiKeyId === item.id;
                           if (isEditing && editingApiKey) {
                             return (
-                              <div
+                              <form
                                 className="codex-provider-key-row is-editing"
                                 key={item.id}
+                                onSubmit={(event) => {
+                                  event.preventDefault();
+                                  copyError.clear();
+                                  void (editingApiKey.mode === "rename"
+                                    ? handleRenameApiKey(currentEditingProvider, item)
+                                    : handleSaveApiKeyEdit());
+                                }}
+                                onKeyDown={(event) => {
+                                  if (event.key === "Escape" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    if (!saving) setEditingApiKey(null);
+                                  }
+                                }}
                               >
                                 <div className="codex-provider-key-edit-fields">
                                   <input
                                     className="form-input"
                                     type="text"
+                                    autoFocus
+                                    aria-label={t("codex.modelProviders.renameApiKeyPrompt", "重命名 API Key")}
                                     value={editingApiKey.name}
                                     onChange={(event) =>
                                       setEditingApiKey((current) =>
@@ -653,7 +669,7 @@ export function CodexModelProviderEditor(props: Props) {
                                     )}
                                     disabled={saving}
                                   />
-                                  <div className="codex-provider-key-input">
+                                  {editingApiKey.mode === "credentials" && <div className="codex-provider-key-input">
                                     <input
                                       className="form-input"
                                       type={apiKeyVisible ? "text" : "password"}
@@ -661,7 +677,7 @@ export function CodexModelProviderEditor(props: Props) {
                                       value={editingApiKey.apiKey}
                                       onChange={(event) =>
                                         setEditingApiKey((current) =>
-                                          current
+                                          current?.mode === "credentials"
                                             ? { ...current, apiKey: event.target.value }
                                             : current,
                                         )
@@ -692,13 +708,12 @@ export function CodexModelProviderEditor(props: Props) {
                                     >
                                       {apiKeyCopied ? <Check size={16} /> : <Copy size={16} />}
                                     </button>
-                                  </div>
+                                  </div>}
                                 </div>
                                 <div className="codex-provider-key-edit-actions">
                                   <button
-                                    type="button"
+                                    type="submit"
                                     className="action-btn success"
-                                    onClick={() => { copyError.clear(); void handleSaveApiKeyEdit(); }}
                                     disabled={saving}
                                     title={t("common.save", "Save")}
                                   >
@@ -714,7 +729,7 @@ export function CodexModelProviderEditor(props: Props) {
                                     <X size={12} />
                                   </button>
                                 </div>
-                              </div>
+                              </form>
                             );
                           }
                           return (
@@ -734,6 +749,7 @@ export function CodexModelProviderEditor(props: Props) {
                             className="action-btn"
                             onClick={() =>
                               setEditingApiKey({
+                                mode: "credentials",
                                 providerId: currentEditingProvider.id,
                                 apiKeyId: item.id,
                                 originalApiKey: item.apiKey,
@@ -749,10 +765,12 @@ export function CodexModelProviderEditor(props: Props) {
                           <button
                             type="button"
                             className="action-btn"
-                            onClick={() =>
-                              setEditingApiKey({ providerId: currentEditingProvider.id, apiKeyId: item.id,
-                                originalApiKey: item.apiKey, apiKey: item.apiKey, name: item.name })
-                            }
+                            onClick={() => {
+                              setFormError(null);
+                              setNotice(null);
+                              setEditingApiKey({ mode: "rename", providerId: currentEditingProvider.id,
+                                apiKeyId: item.id, name: item.name });
+                            }}
                             disabled={saving}
                             title={t("common.rename", "重命名")}
                           >
@@ -856,7 +874,7 @@ export function CodexModelProviderEditor(props: Props) {
               <button
                 className="btn btn-primary codex-provider-save-button"
                 onClick={() => { copyError.clear(); void handleSaveProvider(); }}
-                disabled={saving}
+                disabled={saving || !!editingApiKey}
               >
                 <span className="codex-provider-save-button-label">
                   <span aria-hidden={saving}>
