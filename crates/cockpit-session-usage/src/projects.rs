@@ -1,8 +1,13 @@
 const PROJECT_BACKFILL_CURSOR: &str = "usage_project_v1_cursor";
 const PROJECT_BACKFILL_END: &str = "usage_project_v1_high_water";
 const PROJECT_BACKFILL_COMPLETE: &str = "usage_project_v1_complete";
-#[cfg(not(test))]
-const USAGE_PROJECTS_UPDATED: &str = "codex-session-usage-projects-updated";
+const PROJECT_METADATA_LIMIT: u64 = 1024 * 1024;
+
+pub enum ProjectBackfillStatus {
+    Pending,
+    Completed,
+    AlreadyComplete,
+}
 
 fn ensure_usage_projects(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
@@ -21,46 +26,84 @@ fn ensure_usage_projects(conn: &Connection) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct RolloutUsageProject {
     key: String,
     path: String,
     title: String,
 }
 
-fn rollout_usage_project(path: &Path) -> std::io::Result<RolloutUsageProject> {
-    rollout_usage_project_with_bytes(path).map(|(project, _)| project)
+impl RolloutUsageProject {
+    fn from_payload(payload: &JsonValue) -> Self {
+        let read = |key| {
+            payload
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .trim()
+        };
+        let path = read("cwd").replace('\\', "/");
+        let path = path.trim_end_matches('/');
+        let key = if cfg!(windows) {
+            path.to_ascii_lowercase()
+        } else {
+            path.to_owned()
+        };
+        let title = read("title");
+        Self {
+            key,
+            path: path.to_owned(),
+            title: if title.is_empty() {
+                read("thread_name")
+            } else {
+                title
+            }
+            .to_owned(),
+        }
+    }
 }
 
-fn rollout_usage_project_with_bytes(path: &Path) -> std::io::Result<(RolloutUsageProject, u64)> {
-    let (metadata, bytes) = super::codex_session_rollout_reader::metadata_with_bytes(path)?;
-    let Some(metadata) = metadata else {
-        return Ok((RolloutUsageProject::default(), bytes));
-    };
-    let payload = &metadata["payload"];
-    let read = |key| {
-        payload
-            .get(key)
-            .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-    };
-    let path = read("cwd").replace('\\', "/");
-    let key = super::codex_session_display::normalize_path_for_compare(&path).unwrap_or_default();
-    let title = read("title");
-    let title = if title.is_empty() {
-        read("thread_name")
-    } else {
-        title
-    };
-    Ok((
-        RolloutUsageProject {
-            key,
-            path: path.trim_end_matches('/').to_owned(),
-            title: title.to_owned(),
-        },
-        bytes,
-    ))
+fn read_usage_project(path: &Path) -> std::io::Result<(RolloutUsageProject, u64)> {
+    let stream = rollout::open_reader(path).or_else(|error| {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error);
+        }
+        // Usage may still point to the active path after a logical archive move.
+        let Some((home, name)) = path
+            .ancestors()
+            .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "sessions"))
+            .and_then(Path::parent)
+            .zip(path.file_name())
+        else {
+            return Err(error);
+        };
+        rollout::open_reader(&home.join("archived_sessions").join(name))
+    })?;
+    let mut reader = stream.take(PROJECT_METADATA_LIMIT + 1);
+    let mut line = Vec::new();
+    let mut consumed = 0;
+    loop {
+        line.clear();
+        let count = reader.read_until(b'\n', &mut line)? as u64;
+        consumed += count;
+        if consumed > PROJECT_METADATA_LIMIT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "rollout metadata exceeds 1 MiB",
+            ));
+        }
+        if count == 0 {
+            return Ok((RolloutUsageProject::default(), consumed));
+        }
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            let project = serde_json::from_slice::<JsonValue>(&line)
+                .ok()
+                .filter(|value| value["type"] == "session_meta")
+                .map(|value| RolloutUsageProject::from_payload(&value["payload"]))
+                .unwrap_or_default();
+            return Ok((project, consumed));
+        }
+    }
 }
 
 fn save_usage_project(
@@ -91,38 +134,9 @@ fn usage_projects_complete(conn: &Connection) -> bool {
     get_meta_i64(conn, PROJECT_BACKFILL_COMPLETE) == Some(1)
 }
 
-#[cfg(not(test))]
-fn schedule_usage_projects(path: PathBuf) {
-    crate::modules::background_maintenance::schedule(
-        format!("session-usage-projects:{}", path.display()),
-        move || {
-            let Ok(_guard) = sync_lock().try_lock() else {
-                return Ok(false);
-            };
-            let conn =
-                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-                    .map_err(|error| error.to_string())?;
-            conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=10;")
-                .map_err(|error| error.to_string())?;
-            if usage_projects_complete(&conn) {
-                return Ok(true);
-            }
-            let complete = backfill_usage_projects(&conn)?;
-            if complete {
-                tracing::info!("[CODEX-SESSION-USAGE] 项目索引回填完成");
-                if let Some(app) = crate::get_app_handle() {
-                    use tauri::Emitter;
-                    let _ = app.emit(USAGE_PROJECTS_UPDATED, ());
-                }
-            }
-            Ok(complete)
-        },
-    );
-}
-
-fn backfill_usage_projects(conn: &Connection) -> Result<bool, String> {
+fn backfill_usage_projects(conn: &Connection) -> Result<ProjectBackfillStatus, String> {
     if usage_projects_complete(conn) {
-        return Ok(true);
+        return Ok(ProjectBackfillStatus::AlreadyComplete);
     }
     let end = match get_meta_i64(conn, PROJECT_BACKFILL_END) {
         Some(end) => end,
@@ -139,19 +153,16 @@ fn backfill_usage_projects(conn: &Connection) -> Result<bool, String> {
         }
     };
     let cursor = get_meta_i64(conn, PROJECT_BACKFILL_CURSOR).unwrap_or(0);
-    use super::codex_session_rollout_reader::METADATA_LIMIT;
-    use crate::modules::background_maintenance::{BATCH_BYTES, BATCH_ROWS, BATCH_TIME};
-    // The shared maintenance lane bounds cursor rows and decompressed bytes.
     let batch = {
         let mut statement = conn
             .prepare(
                 "SELECT s.rowid,s.file_path,p.file_path IS NOT NULL
-             FROM session_log_sync s LEFT JOIN session_usage_projects p USING(file_path)
-             WHERE s.rowid>?1 AND s.rowid<=?2 ORDER BY s.rowid LIMIT ?3",
+                 FROM session_log_sync s LEFT JOIN session_usage_projects p USING(file_path)
+                 WHERE s.rowid>?1 AND s.rowid<=?2 ORDER BY s.rowid LIMIT ?3",
             )
             .map_err(|error| error.to_string())?;
         let rows = statement
-            .query_map(params![cursor, end, BATCH_ROWS as i64], |row| {
+            .query_map(params![cursor, end, INSERT_BATCH_SIZE as i64], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -164,32 +175,25 @@ fn backfill_usage_projects(conn: &Connection) -> Result<bool, String> {
     };
     if batch.is_empty() {
         set_meta(conn, PROJECT_BACKFILL_COMPLETE, "1")?;
-        invalidate_usage_bucket_snapshot();
-        return Ok(true);
+        return Ok(ProjectBackfillStatus::Completed);
     }
 
-    let start = std::time::Instant::now();
+    let started = std::time::Instant::now();
     let mut next = cursor;
     let mut updates = Vec::new();
     let mut bytes = 0;
     for (rowid, file_path, indexed) in batch {
         if !indexed {
             let path = Path::new(&file_path);
-            let project = rollout_usage_project_with_bytes(path).or_else(|error| {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    return Err(error);
-                }
-                rollout_usage_project_with_bytes(&path.with_extension("jsonl.zst"))
-            });
-            let project = match project {
-                Ok((project, read)) => {
-                    bytes += read;
+            let project = match read_usage_project(path) {
+                Ok((project, consumed)) => {
+                    bytes += consumed;
                     Some(project)
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => {
-                    bytes += METADATA_LIMIT + 1;
-                    tracing::warn!(
+                    bytes += PROJECT_METADATA_LIMIT + 1;
+                    eprintln!(
                         "[CODEX-SESSION-USAGE] 项目索引回填跳过 {}: {error}",
                         path.display()
                     );
@@ -208,21 +212,28 @@ fn backfill_usage_projects(conn: &Connection) -> Result<bool, String> {
             updates.push((file_path, session_id, project));
         }
         next = rowid;
-        if bytes + METADATA_LIMIT >= BATCH_BYTES || start.elapsed() >= BATCH_TIME {
+        if bytes + PROJECT_METADATA_LIMIT >= BATCH_BYTES || started.elapsed() >= BATCH_TIME {
             break;
         }
     }
-    let had_updates = !updates.is_empty();
     let tx = conn
         .unchecked_transaction()
         .map_err(|error| error.to_string())?;
     for (file_path, session_id, project) in updates {
-        save_usage_project(&tx, &file_path, &session_id, project.as_ref())?;
+        // A different process might have published fresh metadata during the scan.
+        if tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_log_sync WHERE file_path=?1)
+                 AND NOT EXISTS(SELECT 1 FROM session_usage_projects WHERE file_path=?1)",
+                [&file_path],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| error.to_string())?
+        {
+            save_usage_project(&tx, &file_path, &session_id, project.as_ref())?;
+        }
     }
     set_meta(&tx, PROJECT_BACKFILL_CURSOR, &next.to_string())?;
     tx.commit().map_err(|error| error.to_string())?;
-    if had_updates {
-        invalidate_usage_bucket_snapshot();
-    }
-    Ok(false)
+    Ok(ProjectBackfillStatus::Pending)
 }

@@ -1,0 +1,289 @@
+const SESSION_USAGE_ROLLUP: usage_rollup::Rollup = usage_rollup::Rollup {
+    source: "session_usage_events",
+    prefix: "session_usage_v2",
+    width: 60,
+    dimensions: &[
+        "instance_id",
+        "instance_name",
+        "model",
+        "file_path",
+        "session_id",
+        "service_tier",
+        "context_band",
+    ],
+    metrics: &[
+        usage_rollup::Metric {
+            name: "context_input_tokens",
+            expression: "MAX($input_tokens,0)",
+            real: false,
+            maximum: true,
+        },
+        usage_rollup::Metric {
+            name: "input_tokens",
+            expression: "MAX($input_tokens,0)",
+            real: false,
+            maximum: false,
+        },
+        usage_rollup::Metric {
+            name: "cached_input_tokens",
+            expression: "MAX($cached_input_tokens,0)",
+            real: false,
+            maximum: false,
+        },
+        usage_rollup::Metric {
+            name: "output_tokens",
+            expression: "MAX($output_tokens,0)",
+            real: false,
+            maximum: false,
+        },
+    ],
+};
+
+#[cfg(test)]
+fn drop_session_rollup(conn: &Connection) {
+    let mut stmt=conn.prepare("SELECT type,name FROM sqlite_master WHERE name LIKE 'session_usage_v2_%' ORDER BY type DESC").unwrap();
+    let entries = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    drop(stmt);
+    for (kind, name) in entries {
+        if kind == "trigger" || kind == "table" {
+            conn.execute_batch(&format!("DROP {kind} IF EXISTS {name}"))
+                .unwrap();
+        }
+    }
+}
+
+struct UsageBreakdowns {
+    totals: CodexSessionUsageTotals,
+    by_model: Vec<CodexSessionUsageBreakdownRow>,
+    by_instance: Vec<CodexSessionUsageBreakdownRow>,
+    by_project: Vec<CodexSessionUsageBreakdownRow>,
+    by_day: Vec<CodexSessionUsageBreakdownRow>,
+    by_hour: Vec<CodexSessionUsageBreakdownRow>,
+}
+
+#[derive(Default)]
+struct BreakdownBucket {
+    amounts: CodexSessionUsageTotals,
+    label: String,
+    pricing:
+        std::collections::BTreeMap<(String, Option<String>, bool), CodexSessionUsagePricingGroup>,
+}
+
+fn add_usage_amounts(
+    amounts: &mut CodexSessionUsageTotals,
+    pricing: &CodexSessionUsagePricingGroup,
+    requests: u64,
+) {
+    amounts.input_tokens = amounts.input_tokens.saturating_add(pricing.input_tokens);
+    amounts.cached_input_tokens = amounts
+        .cached_input_tokens
+        .saturating_add(pricing.cached_input_tokens);
+    amounts.output_tokens = amounts.output_tokens.saturating_add(pricing.output_tokens);
+    amounts.total_tokens = amounts.input_tokens.saturating_add(amounts.output_tokens);
+    amounts.request_count = amounts.request_count.saturating_add(requests);
+}
+
+impl BreakdownBucket {
+    fn add(
+        &mut self,
+        label: &str,
+        model: Option<&str>,
+        usage: &CodexSessionUsagePricingGroup,
+        requests: u64,
+    ) {
+        if label > self.label.as_str() {
+            self.label = label.to_owned();
+        }
+        add_usage_amounts(&mut self.amounts, usage, requests);
+        if let Some(model) = model {
+            let service_tier = usage.service_tier.clone();
+            let price = self
+                .pricing
+                .entry((
+                    model.to_owned(),
+                    service_tier.clone(),
+                    usage.context_input_tokens > LONG_CONTEXT_THRESHOLD_TOKENS,
+                ))
+                .or_insert_with(|| CodexSessionUsagePricingGroup {
+                    model: Some(model.to_owned()),
+                    service_tier,
+                    context_input_tokens: 0,
+                    input_tokens: 0,
+                    cached_input_tokens: 0,
+                    output_tokens: 0,
+                });
+            price.context_input_tokens = price.context_input_tokens.max(usage.context_input_tokens);
+            price.input_tokens = price.input_tokens.saturating_add(usage.input_tokens);
+            price.cached_input_tokens = price
+                .cached_input_tokens
+                .saturating_add(usage.cached_input_tokens);
+            price.output_tokens = price.output_tokens.saturating_add(usage.output_tokens);
+        }
+    }
+
+    fn into_row(self, key: String) -> CodexSessionUsageBreakdownRow {
+        CodexSessionUsageBreakdownRow {
+            key,
+            label: self.label,
+            input_tokens: self.amounts.input_tokens,
+            cached_input_tokens: self.amounts.cached_input_tokens,
+            output_tokens: self.amounts.output_tokens,
+            total_tokens: self.amounts.total_tokens,
+            request_count: self.amounts.request_count,
+            estimated_cost_usd: None,
+            pricing_usage: self.pricing.into_values().collect(),
+        }
+    }
+}
+
+fn sort_breakdown_by_tokens(rows: &mut [CodexSessionUsageBreakdownRow]) {
+    rows.sort_by(|left, right| {
+        right
+            .total_tokens
+            .cmp(&left.total_tokens)
+            .then_with(|| left.key.cmp(&right.key))
+    });
+}
+
+fn query_usage_breakdowns(
+    conn: &Connection,
+    source: &str,
+    where_sql: &str,
+    params: &[rusqlite::types::Value],
+    include_projects: bool,
+    include_hour: bool,
+    instance_names: &HashMap<String, String>,
+) -> Result<UsageBreakdowns, String> {
+    let project = if include_projects {
+        "COALESCE(project_key,''),project_path"
+    } else {
+        "'',''"
+    };
+    // Read the published rollup once. Keep tier and per-request context maxima
+    // intact while rolling the same rows into each requested dimension.
+    let sql = format!(
+        "SELECT timestamp,instance_id,instance_name,model,service_tier,context_input_tokens,
+                input_tokens,cached_input_tokens,output_tokens,request_count,{project}
+         FROM ({source}) {where_sql}"
+    );
+    let mut statement = conn.prepare(&sql).map_err(|error| error.to_string())?;
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(params))
+        .map_err(|error| error.to_string())?;
+    let mut totals = CodexSessionUsageTotals::default();
+    let mut by_model = HashMap::<String, BreakdownBucket>::new();
+    let mut by_instance = HashMap::<String, BreakdownBucket>::new();
+    let mut by_project = HashMap::<String, BreakdownBucket>::new();
+    let mut by_day = std::collections::BTreeMap::<String, BreakdownBucket>::new();
+    let mut by_hour = std::collections::BTreeMap::<i64, BreakdownBucket>::new();
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let read = || -> rusqlite::Result<_> {
+            let usage = CodexSessionUsagePricingGroup {
+                model: None,
+                service_tier: row
+                    .get::<_, Option<String>>(4)?
+                    .filter(|tier| !tier.is_empty()),
+                context_input_tokens: row.get::<_, i64>(5)?.max(0) as u64,
+                input_tokens: row.get::<_, i64>(6)?.max(0) as u64,
+                cached_input_tokens: row.get::<_, i64>(7)?.max(0) as u64,
+                output_tokens: row.get::<_, i64>(8)?.max(0) as u64,
+            };
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                usage,
+                row.get::<_, i64>(9)?.max(0) as u64,
+                row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
+            ))
+        };
+        let (timestamp, instance, name, model, usage, requests, project, path) =
+            read().map_err(|error| error.to_string())?;
+        let priced = Some(model.as_str());
+        add_usage_amounts(&mut totals, &usage, requests);
+        by_model
+            .entry(model.clone())
+            .or_default()
+            .add(&model, priced, &usage, requests);
+        by_instance.entry(instance).or_default().add(
+            &name,
+            priced.filter(|_| include_projects),
+            &usage,
+            requests,
+        );
+        if include_projects {
+            by_project
+                .entry(project)
+                .or_default()
+                .add(&path, priced, &usage, requests);
+        }
+
+        let day = local_day_key(timestamp);
+        by_day
+            .entry(day.clone())
+            .or_default()
+            .add(&day, priced, &usage, requests);
+        let hour = timestamp / 3600 * 3600;
+        if include_hour && hour > 0 {
+            by_hour
+                .entry(hour)
+                .or_default()
+                .add("", priced, &usage, requests);
+        }
+    }
+    let mut by_model = by_model
+        .into_iter()
+        .map(|(key, bucket)| {
+            let mut row = bucket.into_row(key);
+            for group in &mut row.pricing_usage {
+                group.model = None;
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    let mut by_instance = by_instance
+        .into_iter()
+        .map(|(key, mut bucket)| {
+            if let Some(name) = instance_names
+                .get(&key)
+                .filter(|name| !name.trim().is_empty())
+            {
+                bucket.label.clone_from(name);
+            }
+            bucket.into_row(key)
+        })
+        .collect::<Vec<_>>();
+    let mut by_project = by_project
+        .into_iter()
+        .map(|(key, bucket)| bucket.into_row(key))
+        .collect::<Vec<_>>();
+    sort_breakdown_by_tokens(&mut by_model);
+    sort_breakdown_by_tokens(&mut by_instance);
+    sort_breakdown_by_tokens(&mut by_project);
+
+    Ok(UsageBreakdowns {
+        totals,
+        by_model,
+        by_instance,
+        by_project,
+        by_day: by_day
+            .into_iter()
+            .rev()
+            .map(|(key, bucket)| bucket.into_row(key))
+            .collect(),
+        by_hour: by_hour
+            .into_iter()
+            .map(|(key, mut bucket)| {
+                let key = key.to_string();
+                bucket.label.clone_from(&key);
+                bucket.into_row(key)
+            })
+            .collect(),
+    })
+}
