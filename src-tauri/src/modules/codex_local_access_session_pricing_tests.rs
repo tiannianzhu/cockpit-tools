@@ -10,6 +10,96 @@ fn compute_effective_unit_prices(
     compute_effective_unit_prices_at(pricing, model_id, usage, service_tier, 1_700_000_000_000)
 }
 
+fn pricing_test_collection() -> CodexLocalAccessCollection {
+    let mut collection = serde_json::from_value(json!({
+        "enabled": false,
+        "port": 53823,
+        "apiKey": "pricing-fixture",
+        "accountIds": [],
+        "createdAt": 1,
+        "updatedAt": 1,
+        "gatewayMode": "native",
+        "nativeGatewayDefaultMigrated": true,
+        "modelPricingVersion": DEFAULT_MODEL_PRICING_VERSION,
+        "modelPricingDefaultsVersion": DEFAULT_MODEL_PRICING_VERSION,
+    })).unwrap();
+    sanitize_collection_structure(&mut collection).unwrap();
+    collection
+}
+
+fn explicit_long_override() -> super::CodexLocalAccessModelPricing {
+    let mut pricing = super::model_pricing(
+        "gpt-5.5",
+        Some(272_000),
+        super::codex_price(5.0, 0.5, 30.0),
+        Some(super::codex_price(7.0, 0.7, 40.0)),
+        Some(super::codex_price(10.0, 1.0, 60.0)),
+        None,
+    );
+    pricing.standard_long_price_override = true;
+    pricing
+}
+
+fn long_override_usage(input_tokens: u64) -> super::UsageCapture {
+    super::UsageCapture {
+        input_tokens,
+        ..super::UsageCapture::default()
+    }
+}
+
+#[test]
+fn ultrafast_uses_six_times_standard_and_preserves_long_context_boundaries() {
+    for (model, short, long) in [
+        ("gpt-6.1-sol", (12.0, 0.6, 60.0), (24.0, 1.2, 90.0)),
+        ("gpt-6-astra", (60.0, 6.0, 300.0), (120.0, 12.0, 450.0)),
+    ] {
+        for (input, expected) in [(272_000, short), (272_001, long)] {
+            let usage = long_override_usage(input);
+            let price = super::resolve_effective_model_pricing(None, Some(model), Some(&usage), Some("ultrafast")).unwrap();
+            assert!(super::prices_close(price.input_usd_per_million, expected.0));
+            assert!(super::prices_close(price.cached_input_usd_per_million.unwrap(), expected.1));
+            assert!(super::prices_close(price.output_usd_per_million, expected.2));
+            let session_cost = super::try_estimate_model_token_cost_usd_for_service_tier(
+                model, Some("ultrafast"), input, 100_000, 20_000, 10_000,
+            ).expect("Ultrafast session pricing");
+            let expected_cost = match (model, input > 272_000) {
+                ("gpt-6.1-sol", false) => 1.572,
+                ("gpt-6.1-sol", true) => 2.844,
+                ("gpt-6-astra", false) => 7.92,
+                ("gpt-6-astra", true) => 14.34,
+                _ => unreachable!(),
+            };
+            assert!(super::prices_close(session_cost, expected_cost));
+        }
+    }
+}
+
+#[test]
+fn speed_long_prices_are_independent_absolute_overrides() {
+    use crate::models::codex_local_access::CodexLocalAccessPriceOverride;
+    let mut pricing = explicit_long_override();
+    pricing.fast_long_override = Some(CodexLocalAccessPriceOverride {
+        input: Some(11.0), cached_input: Some(0.0), output: None,
+    });
+    pricing.ultrafast_long_override = Some(CodexLocalAccessPriceOverride {
+        input: None, cached_input: None, output: Some(80.0),
+    });
+    let normalized = super::normalize_model_pricings(vec![pricing]);
+    let stored: super::CodexLocalAccessModelPricing =
+        serde_json::from_value(serde_json::to_value(&normalized[0]).unwrap()).unwrap();
+    for (tokens, tier, expected) in [
+        (272_000, "priority", (10.0, 1.0, 60.0)),
+        (272_001, "priority", (11.0, 0.0, 90.0)),
+        (272_001, "ultrafast", (42.0, 4.2, 80.0)),
+        (272_001, "default", (7.0, 0.7, 40.0)),
+    ] {
+        let rates = compute_effective_unit_prices(&stored, &stored.model_id, Some(&long_override_usage(tokens)), Some(tier));
+        assert!(super::prices_close(rates.input_usd_per_million, expected.0));
+        assert!(super::prices_close(rates.cached_input_usd_per_million, expected.1));
+        assert!(super::prices_close(rates.output_usd_per_million, expected.2));
+    }
+}
+
 #[test]
 fn resolves_default_model_pricing_by_tier_and_context_band() {
     let short_usage = UsageCapture {
@@ -356,6 +446,325 @@ fn estimates_session_cost_using_request_tier_and_context_size() {
 }
 
 #[test]
+fn auto_review_session_cost_is_free_for_all_tiers_and_contexts() {
+    for (tier, context) in [
+        (None, 100),
+        (
+            Some("priority"),
+            CODEX_LOCAL_ACCESS_LONG_CONTEXT_THRESHOLD_TOKENS + 1,
+        ),
+        (Some("ultrafast"), 100),
+        (Some("unrecognized-tier"), 100),
+    ] {
+        assert_eq!(
+            try_estimate_model_token_cost_usd_for_service_tier(
+                "codex-auto-review",
+                tier,
+                context,
+                1_000_000,
+                250_000,
+                100_000,
+            ),
+            Some(0.0),
+            "tier: {tier:?}, context: {context}",
+        );
+    }
+    assert_eq!(
+        super::estimate_known_model_token_cost_usd(
+            "codex-auto-review",
+            1_000_000,
+            250_000,
+            100_000,
+        ),
+        Some(0.0),
+    );
+    assert!(
+        super::estimate_known_model_token_cost_usd(
+            "gpt-6.1-sol", 1_000_000, 250_000, 100_000,
+        ).unwrap() > 0.0
+    );
+}
+
+#[test]
+fn auto_review_pricing_upgrade_removes_paid_preset() {
+    let mut collection = pricing_test_collection();
+    collection.model_pricing_version = 6;
+    let custom = model_pricing(
+        "gpt-5.6-luna",
+        None,
+        codex_price(9.9, 0.9, 19.0),
+        None,
+        None,
+        None,
+    );
+    collection.model_pricings = vec![
+        model_pricing(
+            "codex-auto-review",
+            Some(272_000),
+            codex_price(5.0, 0.5, 30.0),
+            None,
+            Some(codex_price(10.0, 1.0, 60.0)),
+            None,
+        ),
+        custom,
+    ];
+    super::sanitize_collection_structure(&mut collection).unwrap();
+    assert_eq!(collection.model_pricing_version, DEFAULT_MODEL_PRICING_VERSION);
+    assert_eq!(collection.model_pricings.len(), 1);
+    let kept = &collection.model_pricings[0];
+    assert_eq!(kept.model_id, "gpt-5.6-luna");
+    assert_eq!(kept.input_usd_per_million, 9.9);
+    assert_eq!(kept.cached_input_usd_per_million, Some(0.9));
+    assert_eq!(kept.output_usd_per_million, 19.0);
+    let pricing = resolve_base_model_pricing(Some(&collection), "codex-auto-review").unwrap();
+    assert_eq!(
+        calculate_usage_cost_usd_from_tokens(1_000_000, 100_000, 250_000, &pricing),
+        0.0,
+    );
+}
+
+#[test]
+fn auto_review_custom_prices_cannot_charge_gateway_requests() {
+    let mut paid_review = model_pricing(
+        "codex-auto-review", Some(272_000), codex_price(2.0, 0.5, 6.0),
+        Some(codex_price(3.0, 0.7, 9.0)), Some(codex_price(7.0, 2.0, 17.0)), None,
+    );
+    paid_review.standard_long_price_override = true;
+    let control = model_pricing(
+        "paid-fixture", None, codex_price(3.0, 0.25, 9.0), None, None, None,
+    );
+    let mut collection = pricing_test_collection();
+    collection.model_pricings = vec![paid_review, control.clone()];
+    let usage = UsageCapture {
+        input_tokens: 1_000_000, output_tokens: 100_000, total_tokens: 1_100_000,
+        cached_tokens: 250_000, reasoning_tokens: 0, token_breakdown: None,
+    };
+    for (model, tier, input) in [
+        ("codex-auto-review", None, 100),
+        ("codex-auto-review", None, usage.input_tokens),
+        (" CODEX-AUTO-REVIEW ", Some("priority"), usage.input_tokens),
+    ] {
+        let request_usage = UsageCapture { input_tokens: input, ..usage.clone() };
+        let pricing = resolve_effective_model_pricing(
+            Some(&collection), Some(model), Some(&request_usage), tier,
+        ).unwrap();
+        assert_eq!(calculate_usage_cost_usd(Some(&request_usage), Some(&pricing)), 0.0,
+            "model={model}, tier={tier:?}, input={input}");
+        assert_eq!(pricing.input_usd_per_million, 0.0);
+        assert_eq!(pricing.cached_input_usd_per_million, Some(0.0));
+        assert_eq!(pricing.output_usd_per_million, 0.0);
+    }
+    assert_eq!(resolve_base_model_pricing(Some(&collection), "paid-fixture").unwrap(), control);
+    assert!((calculate_usage_cost_usd(Some(&usage), Some(&control)) - 3.2125).abs() < 1e-9);
+}
+
+#[test]
+fn ultrafast_defaults_upgrade_custom_versions_only_once() {
+    for (old_version, migrated) in [
+        (DEFAULT_MODEL_PRICING_VERSION - 1, true),
+        (DEFAULT_MODEL_PRICING_VERSION + 32, true),
+        (DEFAULT_MODEL_PRICING_VERSION + 32, false),
+    ] {
+        let mut collection = pricing_test_collection();
+        let control = model_pricing(
+            "paid-fixture", None, codex_price(3.0, 0.25, 9.0), None, None, None,
+        );
+        collection.model_pricing_version = old_version;
+        collection.model_pricings = vec![control.clone()];
+        let mut legacy = serde_json::to_value(&collection).unwrap();
+        let object = legacy.as_object_mut().unwrap();
+        object.remove("modelPricingDefaultsVersion");
+        object.insert("autoReviewPricingMigrated".into(), serde_json::json!(migrated));
+        collection = serde_json::from_value(legacy).unwrap();
+
+        super::sanitize_collection_structure(&mut collection).unwrap();
+        assert_eq!(collection.model_pricing_version, old_version + 1);
+        assert_eq!(collection.model_pricings, vec![control]);
+        collection = serde_json::from_value(serde_json::to_value(&collection).unwrap()).unwrap();
+        super::sanitize_collection_structure(&mut collection).unwrap();
+        assert_eq!(collection.model_pricing_version, old_version + 1);
+    }
+}
+
+#[test]
+fn auto_review_custom_prices_upgrade_high_versions_only_once() {
+    for had_override in [true, false] {
+        let mut collection = pricing_test_collection();
+        let old_version = DEFAULT_MODEL_PRICING_VERSION + 12;
+        collection.model_pricing_version = old_version;
+        let control = model_pricing(
+            "paid-fixture", None, codex_price(3.0, 0.25, 9.0), None, None, None,
+        );
+        collection.model_pricings = vec![control.clone()];
+        if had_override {
+            collection.model_pricings.push(model_pricing(
+                "codex-auto-review", None, codex_price(2.0, 0.5, 6.0), None, None, None,
+            ));
+        } else {
+            // Old configuration cannot reveal its pricing policy from the user version.
+            let mut old_json = serde_json::to_value(&collection).unwrap();
+            old_json.as_object_mut().unwrap().remove("modelPricingDefaultsVersion");
+            collection = serde_json::from_value(old_json).unwrap();
+            assert_eq!(collection.model_pricing_defaults_version, 0);
+        }
+        super::sanitize_collection_structure(&mut collection).unwrap();
+        assert_eq!(collection.model_pricing_version, old_version + 1, "had_override={had_override}");
+        assert_eq!(collection.model_pricing_defaults_version, DEFAULT_MODEL_PRICING_VERSION);
+        assert_eq!(collection.model_pricings, vec![control]);
+        collection = serde_json::from_value(serde_json::to_value(&collection).unwrap()).unwrap();
+        super::sanitize_collection_structure(&mut collection).unwrap();
+        assert_eq!(collection.model_pricing_version, old_version + 1);
+    }
+}
+
+#[test]
+fn auto_review_custom_prices_reprice_history_without_changing_usage() {
+    let old_version = DEFAULT_MODEL_PRICING_VERSION + 12;
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = open_local_access_logs_db_once(&dir.path().join("logs.sqlite"), true).unwrap();
+    let usage = UsageCapture {
+        input_tokens: 1_000_000, output_tokens: 100_000, total_tokens: 1_100_000,
+        cached_tokens: 250_000, reasoning_tokens: 0, token_breakdown: None,
+    };
+    let control = model_pricing(
+        "paid-fixture", None, codex_price(3.0, 0.25, 9.0), None, None, None,
+    );
+    let legacy_review = model_pricing(
+        "codex-auto-review", None, codex_price(10.0, 1.0, 45.0), None, None, None,
+    );
+    for (request, pricing, cost) in [
+        ("review", &legacy_review, 12.25),
+        ("control", &control, 3.2125),
+    ] {
+        let event = CodexLocalAccessUsageEvent {
+            timestamp: 1_700_000_000_000,
+            request_id: request.into(),
+            account_id: "fixture-account".into(),
+            model_id: pricing.model_id.clone(),
+            request_kind: CodexLocalAccessRequestKind::Text,
+            success: true,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            cached_tokens: usage.cached_tokens,
+            input_usd_per_million: pricing.input_usd_per_million,
+            output_usd_per_million: pricing.output_usd_per_million,
+            cached_input_usd_per_million: pricing.cached_input_usd_per_million,
+            estimated_cost_usd: cost,
+            model_pricing_version: old_version,
+            ..Default::default()
+        };
+        insert_local_access_usage_event_with_identity(&conn, &event, None).unwrap();
+    }
+    let before: (i64, i64, i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(total_tokens), SUM(cached_tokens) FROM request_logs",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    ).unwrap();
+    let mut collection = pricing_test_collection();
+    collection.model_pricing_version = old_version;
+    collection.model_pricings = vec![control.clone()];
+    let mut old_json = serde_json::to_value(&collection).unwrap();
+    old_json.as_object_mut().unwrap().remove("modelPricingDefaultsVersion");
+    collection = serde_json::from_value(old_json).unwrap();
+    assert_eq!(collection.model_pricing_defaults_version, 0);
+    super::sanitize_collection_structure(&mut collection).unwrap();
+    assert!(collection.model_pricing_version > old_version);
+    let review_models = vec!["codex-auto-review".to_string()];
+    assert_eq!(count_request_logs_for_model_ids(
+        &conn, Some(&review_models), Some(collection.model_pricing_version),
+    ).unwrap(), 1);
+    reprice_request_logs_for_collection(&mut conn, &collection).unwrap();
+    let review: (f64, u64, f64, f64, Option<f64>) = conn.query_row(
+        "SELECT estimated_cost_usd, model_pricing_version, input_usd_per_million, output_usd_per_million, cached_input_usd_per_million FROM request_logs WHERE request_id='review'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    ).unwrap();
+    assert_eq!(review.0, 0.0);
+    assert!(review.1 > old_version);
+    assert_eq!((review.2, review.3, review.4), (0.0, 0.0, Some(0.0)));
+    let control_cost: f64 = conn.query_row(
+        "SELECT estimated_cost_usd FROM request_logs WHERE request_id='control'", [], |row| row.get(0),
+    ).unwrap();
+    assert!((control_cost - 3.2125).abs() < 1e-9);
+    assert_eq!(resolve_base_model_pricing(Some(&collection), "paid-fixture").unwrap(), control);
+    let after = conn.query_row(
+        "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(total_tokens), SUM(cached_tokens) FROM request_logs",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    ).unwrap();
+    assert_eq!(before, after);
+    drop(conn);
+}
+
+#[test]
+fn terra_defaults_upgrade_reprices_deployed_version_10_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = open_local_access_logs_db_once(&dir.path().join("logs.sqlite"), true).unwrap();
+    let usage = UsageCapture {
+        input_tokens: 200_000, output_tokens: 10_000, total_tokens: 210_000,
+        cached_tokens: 100_000, reasoning_tokens: 0, token_breakdown: None,
+    };
+    // Reproduce a persisted request from before Terra had built-in prices.
+    let event = CodexLocalAccessUsageEvent {
+        timestamp: 1_700_000_000_000,
+        request_id: "terra".into(),
+        account_id: "fixture-account".into(),
+        model_id: "gpt-6.1-terra".into(),
+        request_kind: CodexLocalAccessRequestKind::Text,
+        success: true,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        total_tokens: usage.total_tokens,
+        cached_tokens: usage.cached_tokens,
+        model_pricing_version: 10,
+        ..Default::default()
+    };
+    insert_local_access_usage_event_with_identity(&conn, &event, None).unwrap();
+    let before: (i64, i64, i64, i64) = conn.query_row(
+        "SELECT input_tokens, output_tokens, total_tokens, cached_tokens FROM request_logs WHERE request_id='terra'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    let control = model_pricing(
+        "paid-fixture", None, codex_price(3.0, 0.25, 9.0), None, None, None,
+    );
+    let mut collection = pricing_test_collection();
+    collection.model_pricing_version = 10;
+    collection.model_pricing_defaults_version = 10;
+    collection.model_pricings = vec![control.clone()];
+    super::sanitize_collection_structure(&mut collection).unwrap();
+    assert!(collection.model_pricing_version > 10);
+    assert!(collection.model_pricing_defaults_version > 10);
+    assert_eq!(collection.model_pricings, vec![control.clone()]);
+    let migrated_version = collection.model_pricing_version;
+    let migrated_defaults_version = collection.model_pricing_defaults_version;
+    let terra_models = vec!["gpt-6.1-terra".to_string()];
+    assert_eq!(count_request_logs_for_model_ids(
+        &conn, Some(&terra_models), Some(migrated_version),
+    ).unwrap(), 1, "the migrated version must select the old row for background repricing");
+    reprice_request_logs_for_collection(&mut conn, &collection).unwrap();
+    let repriced: (f64, u64, f64, f64, Option<f64>) = conn.query_row(
+        "SELECT estimated_cost_usd, model_pricing_version, input_usd_per_million, output_usd_per_million, cached_input_usd_per_million FROM request_logs WHERE request_id='terra'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    ).unwrap();
+    // Published Standard rates: 100k uncached * $1/M + 100k cached * $0.05/M + 10k output * $5/M.
+    assert!((repriced.0 - 0.155).abs() < 1e-9);
+    assert_eq!(repriced.1, migrated_version);
+    assert_eq!((repriced.2, repriced.3, repriced.4), (1.0, 5.0, Some(0.05)));
+    let after = conn.query_row(
+        "SELECT input_tokens, output_tokens, total_tokens, cached_tokens FROM request_logs WHERE request_id='terra'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!(before, after);
+    collection = serde_json::from_value(serde_json::to_value(&collection).unwrap()).unwrap();
+    super::sanitize_collection_structure(&mut collection).unwrap();
+    assert_eq!(collection.model_pricing_version, migrated_version);
+    assert_eq!(collection.model_pricing_defaults_version, migrated_defaults_version);
+    assert_eq!(collection.model_pricings, vec![control]);
+    assert_eq!(count_request_logs_for_model_ids(
+        &conn, Some(&terra_models), Some(collection.model_pricing_version),
+    ).unwrap(), 0);
+    drop(conn);
+}
+
+#[test]
 fn session_cost_requires_published_context_rates() {
     let threshold = CODEX_LOCAL_ACCESS_LONG_CONTEXT_THRESHOLD_TOKENS;
     let estimate = |model, tier, context| {
@@ -376,5 +785,290 @@ fn session_cost_requires_published_context_rates() {
     let ultrafast = estimate("gpt-6-astra", Some("ultrafast"), threshold).unwrap();
     assert!(ultrafast > estimate("gpt-6-astra", Some("fast"), threshold).unwrap());
     assert!(estimate("gpt-6-astra", Some("ultrafast"), threshold + 1).unwrap() > ultrafast);
-    assert!(estimate("gpt-5.5", Some("ultrafast"), 1).is_none());
+    assert!(super::prices_close(
+        estimate("gpt-5.5", Some("ultrafast"), 1).unwrap(),
+        estimate("gpt-5.5", None, 1).unwrap() * 6.0,
+    ));
+}
+
+#[test]
+fn drops_legacy_default_56_overrides_but_keeps_custom_rates() {
+    let kept = super::drop_superseded_default_56_model_pricings(vec![
+        model_pricing(
+            "gpt-5.6-sol",
+            Some(272_000),
+            codex_price(5.0, 0.5, 30.0),
+            None,
+            Some(codex_price(10.0, 1.0, 60.0)),
+            None,
+        ),
+        model_pricing(
+            "gpt-5.6",
+            Some(272_000),
+            codex_price(5.0, 0.5, 30.0),
+            None,
+            Some(codex_price(10.0, 1.0, 60.0)),
+            None,
+        ),
+        model_pricing(
+            "gpt-5.6-terra",
+            Some(272_000),
+            codex_price(2.5, 0.25, 15.0),
+            None,
+            Some(codex_price(5.0, 0.5, 30.0)),
+            None,
+        ),
+        model_pricing(
+            "gpt-5.6-luna",
+            Some(272_000),
+            codex_price(1.0, 0.1, 6.0),
+            None,
+            Some(codex_price(2.0, 0.2, 12.0)),
+            None,
+        ),
+        model_pricing(
+            "gpt-5.6-luna",
+            Some(272_000),
+            codex_price(9.9, 0.9, 19.0),
+            None,
+            None,
+            None,
+        ),
+        model_pricing(
+            "gpt-5.5",
+            Some(272_000),
+            codex_price(5.0, 0.5, 30.0),
+            None,
+            Some(codex_price(10.0, 1.0, 60.0)),
+            None,
+        ),
+    ]);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].model_id, "gpt-5.6-luna");
+    assert_eq!(kept[0].input_usd_per_million, 9.9);
+
+    let mut upgraded = pricing_test_collection();
+    upgraded.model_pricing_version = 3;
+    upgraded.model_pricings = vec![
+        model_pricing(
+            "gpt-5.6-sol",
+            Some(272_000),
+            codex_price(5.0, 0.5, 30.0),
+            None,
+            Some(codex_price(10.0, 1.0, 60.0)),
+            None,
+        ),
+        model_pricing(
+            "gpt-5.6-luna",
+            Some(272_000),
+            codex_price(9.9, 0.9, 19.0),
+            None,
+            None,
+            None,
+        ),
+    ];
+    super::sanitize_collection_structure(&mut upgraded).expect("upgrade pricing book");
+    assert_eq!(upgraded.model_pricing_version, DEFAULT_MODEL_PRICING_VERSION);
+    assert_eq!(upgraded.model_pricings.len(), 1);
+    assert_eq!(upgraded.model_pricings[0].model_id, "gpt-5.6-luna");
+    assert_eq!(upgraded.model_pricings[0].input_usd_per_million, 9.9);
+
+    let mut custom_after_upgrade = pricing_test_collection();
+    custom_after_upgrade.model_pricings = vec![model_pricing(
+        "gpt-5.6-sol",
+        Some(272_000),
+        codex_price(5.0, 0.5, 30.0),
+        None,
+        Some(codex_price(10.0, 1.0, 60.0)),
+        None,
+    )];
+    super::sanitize_collection_structure(&mut custom_after_upgrade)
+        .expect("keep prices customized after upgrade");
+    assert_eq!(custom_after_upgrade.model_pricings.len(), 1);
+
+    let mut collection = pricing_test_collection();
+    collection.model_pricings = vec![model_pricing(
+        "gpt-5.6-luna",
+        Some(272_000),
+        codex_price(1.0, 0.1, 6.0),
+        None,
+        Some(codex_price(2.0, 0.2, 12.0)),
+        None,
+    )];
+    let usage = UsageCapture {
+        input_tokens: 100,
+        output_tokens: 10,
+        total_tokens: 110,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        token_breakdown: None,
+    };
+    collection.model_pricings =
+        super::drop_superseded_default_56_model_pricings(collection.model_pricings);
+    let luna = resolve_effective_model_pricing(
+        Some(&collection),
+        Some("gpt-5.6-luna"),
+        Some(&usage),
+        None,
+    )
+    .expect("legacy snapshot should fall back to new book");
+    assert_eq!(luna.input_usd_per_million, 0.2);
+    assert_eq!(luna.output_usd_per_million, 1.2);
+}
+
+#[test]
+fn retired_gpt_55_session_cost_preserves_fast_rates() {
+    assert_eq!(try_estimate_model_token_cost_usd_for_service_tier(
+        "gpt-5.5", Some("priority"), 272_000, 1_000_000, 0, 0,
+    ), Some(12.5));
+}
+
+#[test]
+fn grok_47_prices_match_official_inclusive_long_context_and_exact_aliases() {
+    for model in ["grok-4.7", "grok-4.7-latest", "xai/grok-4.7", "team/GROK-4.7(high)"] {
+        for (input_tokens, rates) in [(199_999, (2.0, 0.5, 6.0)), (200_000, (4.0, 1.0, 12.0)), (200_001, (4.0, 1.0, 12.0))] {
+            let usage = UsageCapture { input_tokens, cached_tokens: 100_000, output_tokens: 10_000, ..Default::default() };
+            for tier in [None, Some("priority"), Some("flex"), Some("ultrafast")] {
+                let pricing = resolve_effective_model_pricing(None, Some(model), Some(&usage), tier).unwrap();
+                assert_eq!((pricing.input_usd_per_million, pricing.cached_input_usd_per_million.unwrap(), pricing.output_usd_per_million), rates, "{model}/{input_tokens}/{tier:?}");
+                let expected = (input_tokens - 100_000) as f64 * rates.0 / 1_000_000.0 + 100_000.0 * rates.1 / 1_000_000.0 + 10_000.0 * rates.2 / 1_000_000.0;
+                assert!((calculate_usage_cost_usd(Some(&usage), Some(&pricing)) - expected).abs() < 1e-10);
+                let session_cost = try_estimate_model_token_cost_usd_for_service_tier(
+                    model, tier, input_tokens, input_tokens, 100_000, 10_000,
+                ).expect("published Grok session rates");
+                assert!((session_cost - expected).abs() < 1e-10);
+            }
+        }
+    }
+    for unknown in ["grok-4.7-build-fast", "grok-4.7-preview", "grok-4.70", "grok-5", "custom-grok-4.7"] {
+        assert!(super::price_book_entry_for_model(unknown).is_none(), "{unknown}");
+    }
+}
+
+#[test]
+fn retired_prices_are_history_only_and_upgrade_preserves_custom_rates() {
+    use super::{
+        default_model_pricing_presets, price_book_entry_to_model_pricing,
+        HISTORICAL_CODEX_MODEL_PRICE_BOOK,
+    };
+    assert!(default_model_pricing_presets()
+        .iter()
+        .all(|price| {
+            price.model_id != "gpt-5.5"
+                && !crate::modules::codex_wakeup::is_codex_model_before_5_5(&price.model_id)
+        }));
+    let legacy = price_book_entry_to_model_pricing(
+        HISTORICAL_CODEX_MODEL_PRICE_BOOK
+            .iter()
+            .find(|entry| entry.model_id == "gpt-5.5")
+            .unwrap(),
+    );
+    let mut collection = pricing_test_collection();
+    collection.model_pricing_version = 8;
+    collection.model_pricing_defaults_version = DEFAULT_MODEL_PRICING_VERSION;
+    let mut customized = legacy.clone();
+    customized.model_id = "gpt-5.4-mini".into();
+    customized.input_usd_per_million = 99.0;
+    collection.model_pricings = vec![legacy, customized.clone()];
+    super::sanitize_collection_structure(&mut collection).unwrap();
+    assert_eq!(
+        collection.model_pricing_version,
+        DEFAULT_MODEL_PRICING_VERSION
+    );
+    assert!(collection.model_pricing_version > 8);
+    assert_eq!(collection.model_pricings.len(), 1);
+    assert_eq!(collection.model_pricings[0].input_usd_per_million, 99.0);
+    assert_eq!(collection.model_pricings[0].model_id, customized.model_id);
+    assert!(!super::sanitize_collection_structure(&mut collection).unwrap());
+}
+
+#[test]
+fn gpt_6_2_official_rates_use_request_date_and_cache_lifetimes() {
+    use super::{calculate_usage_cost_usd, native_usage_capture, resolve_effective_model_pricing_at};
+    let change = 1_803_888_000_000;
+    for (model, standard) in [("team/gpt-6.2-sol-2026-11-17", [2., 0.1, 10.]), ("gpt-6.2-astra", [8., 0.4, 40.])] {
+        let usage = native_usage_capture(&serde_json::json!({
+            "input_tokens": 12_000,
+            "output_tokens": 100,
+            "input_tokens_details": {
+                "cached_tokens": 4000, "cache_write_tokens": 7000,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 3000, "ttl_12h_tokens": 4000}
+            }
+        }));
+        for (timestamp, factor) in [(change - 1, 3.0), (change, 6.0)] {
+            let price = resolve_effective_model_pricing_at(None, Some(model), Some(&usage), Some("ultrafast"), timestamp).unwrap();
+            assert_eq!(price.input_usd_per_million, standard[0] * factor);
+            assert_eq!(price.cached_input_usd_per_million, Some(standard[1] * factor));
+            assert_eq!(price.output_usd_per_million, standard[2] * factor);
+            let expected = (standard[0] * (1000. + 3000. * 1.25 + 4000. * 2.5)
+                + standard[1] * 4000. + standard[2] * 100.) * factor / 1_000_000.;
+            assert!((calculate_usage_cost_usd(Some(&usage), Some(&price)) - expected).abs() < 1e-12);
+        }
+        let long = native_usage_capture(&serde_json::json!({"input_tokens":272001,"output_tokens":1}));
+        let price = resolve_effective_model_pricing_at(None, Some(model), Some(&long), Some("priority"), change).unwrap();
+        assert_eq!(price.input_usd_per_million, standard[0] * 4.);
+        assert_eq!(price.output_usd_per_million, standard[2] * 3.);
+    }
+}
+
+
+#[test]
+fn request_log_db_preserves_api_key_label_error_and_pricing_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open_local_access_logs_db_once(&dir.path().join("logs.sqlite"), true).unwrap();
+    let pricing_version = DEFAULT_MODEL_PRICING_VERSION + 1;
+    let long_error = format!("upstream failed: {} tail-marker", "provider diagnostic ".repeat(128));
+    let event = CodexLocalAccessUsageEvent {
+        request_id: "req-long-error".into(),
+        timestamp: 1_700_000_000_000,
+        api_key_id: "key-1".into(),
+        api_key_label: "Production Key".into(),
+        model_id: "gpt-5.4".into(),
+        request_kind: CodexLocalAccessRequestKind::Text,
+        error_message: long_error.clone(),
+        model_pricing_version: pricing_version,
+        ..Default::default()
+    };
+    insert_local_access_usage_event_with_identity(&conn, &event, None).unwrap();
+    let loaded: (String, String, u64) = conn.query_row(
+        "SELECT api_key_label, error_message, model_pricing_version FROM request_logs WHERE request_id='req-long-error'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!(loaded, ("Production Key".into(), long_error, pricing_version));
+}
+
+#[test]
+fn background_reprice_reads_only_stale_pricing_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open_local_access_logs_db_once(&dir.path().join("logs.sqlite"), true).unwrap();
+    let stale_version = DEFAULT_MODEL_PRICING_VERSION;
+    let current_version = stale_version + 1;
+    for (request_id, timestamp, model_pricing_version) in [
+        ("req-stale", 1_700_000_000_000, stale_version),
+        ("req-current", 1_700_000_000_001, current_version),
+    ] {
+        let event = CodexLocalAccessUsageEvent {
+            request_id: request_id.into(),
+            timestamp,
+            model_id: "gpt-5.4".into(),
+            request_kind: CodexLocalAccessRequestKind::Text,
+            success: true,
+            input_tokens: 1_000,
+            total_tokens: 1_000,
+            model_pricing_version,
+            ..Default::default()
+        };
+        insert_local_access_usage_event_with_identity(&conn, &event, None).unwrap();
+    }
+
+    let model_ids = vec!["gpt-5.4".to_string()];
+    assert_eq!(
+        count_request_logs_for_model_ids(&conn, Some(&model_ids), Some(current_version)).unwrap(),
+        1,
+    );
+    let mut cursors = HashMap::from([("gpt-5.4".to_string(), 0_i64)]);
+    let rows = read_request_log_reprice_batch(&conn, &mut cursors, 10, Some(current_version)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].previous_model_pricing_version, stale_version);
 }

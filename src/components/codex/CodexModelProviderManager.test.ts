@@ -10,6 +10,7 @@ import { isCodexApiKeyAccount } from '../../types/codex';
 import type { CodexAccount } from '../../types/codex';
 import {
   compareCodexModelProviderChatTestRecords,
+  findCodexModelProviderForAccount,
   type CodexModelProviderChatTestRecord,
 } from '../../services/codexModelProviderService';
 import {
@@ -70,7 +71,7 @@ function harness() {
     updateCodexAccountName: async (...args: unknown[]) => { renamedAccounts.push(args); },
     emitAccountsChanged: async () => {}, reloadProviders: async () => {},
     normalizeCodexModelProviderBaseUrl: (value: string) => value.replace(/\/$/, ''),
-    resolveCodexModelProviderAccountName, shouldSyncCodexModelProviderAccountName,
+    resolveCodexModelProviderAccountName, shouldSyncCodexModelProviderAccountName, findCodexModelProviderForAccount,
     isCodexApiKeyAccount: () => true, parseServiceError: (error: unknown) => String(error),
     maskApiKey: () => 'sk-****', Check: 'check', X: 'close', KeyRound: 'key-icon',
     Pencil: 'pencil', Trash2: 'trash', Eye: 'eye', EyeOff: 'eye-off', Copy: 'copy',
@@ -331,7 +332,7 @@ test('editing only a provider key retains each linked account mode and its model
   const account = {
     email: 'api@example.com', tokens: { access_token: '', id_token: '' }, created_at: 1, last_used: 1,
     id: 'old-id', auth_mode: 'apikey', openai_api_key: 'old-key', api_base_url: provider.baseUrl,
-    api_provider_mode: 'custom', api_model_catalog: ['account-model'], api_wire_api: 'responses',
+    api_provider_mode: 'custom', api_provider_id: provider.id, api_model_catalog: ['account-model'], api_wire_api: 'responses',
     api_sync_model_catalog_to_codex: true, api_supports_vision: true,
     api_model_vision_support: { 'account-model': true }, api_vision_routing_model: 'account-model',
     api_model_context_windows: { 'account-model': 256000 }, api_supports_websockets: false,
@@ -342,6 +343,7 @@ test('editing only a provider key retains each linked account mode and its model
     useCallback: (fn: unknown) => fn, saving: false, providers: [provider], accounts: [account],
     editingApiKey: { mode: 'credentials', name: 'Key', providerId: 'provider', apiKeyId: 'key', apiKey: 'new-key', originalApiKey: 'old-key' },
     isCodexApiKeyAccount, resolveCodexApiProviderPresetId, CODEX_API_PROVIDER_CUSTOM_ID, resolveAccountUsageBaseUrl,
+    findCodexModelProviderForAccount,
     normalizeCodexModelProviderBaseUrl: (url: string) => url.replace(/\/+$/, '').toLowerCase(),
     resolveProviderWireApi: () => 'responses',
     updateApiKeyOnCodexModelProvider: async () => provider,

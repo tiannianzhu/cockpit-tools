@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { loadHookModule } from '../../tests/helpers/reactHookHarness';
 import { MFA_STORAGE_KEY_SAVED } from '../utils/mfaVault';
-import { ALL_PLATFORM_IDS } from '../types/platform';
+import { ALL_PLATFORM_IDS, isAccountPlatform } from '../types/platform';
 import type { CodexWakeupState } from '../types/codexWakeup';
 import { CODEX_TOP_LAYOUT_STORAGE_KEY, normalizeCodexTopLayout } from '../utils/codexTopLayoutPreferences';
 
@@ -112,7 +112,7 @@ function harness(accounts: Account[] = [], diskOrder: string[] = [], importedAcc
       return codexWakeupState;
     },
   };
-  imports['../types/platform'] = { ALL_PLATFORM_IDS };
+  imports['../types/platform'] = { ALL_PLATFORM_IDS, isAccountPlatform };
   imports['../utils/codexTopLayoutPreferences'] = preferences;
   imports['../utils/durableUiSettings'] = durableSettings;
   imports['../utils/mfaVault'] = loadHookModule(new URL('../utils/mfaVault.ts', import.meta.url), {}, globals).exports;

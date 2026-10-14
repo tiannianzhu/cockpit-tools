@@ -47,7 +47,7 @@ function fixture(file: string, exportName: string) {
 }
 
 const followButton = (row: any) => nodes(row).find(node => node.type === 'button'
-  && node.props['aria-label'] === '跟随本地切换账户');
+  && node.props['aria-label'] === '跟随本地账户或 API 服务');
 
 test('host follow controls independently enable two targets and disable only the chosen target', async () => {
   const s = fixture('./CodexSshServersPanel.tsx', 'CodexSshServersPanel');

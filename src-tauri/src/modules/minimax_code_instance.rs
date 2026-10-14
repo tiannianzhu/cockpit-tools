@@ -305,6 +305,13 @@ pub fn update_instance(params: UpdateInstanceParams) -> Result<InstanceProfile, 
 }
 
 pub fn delete_instance(instance_id: &str) -> Result<(), String> {
+    delete_instance_with(instance_id, modules::instance::delete_instance_directory)
+}
+
+fn delete_instance_with(
+    instance_id: &str,
+    delete_directory: impl FnOnce(&std::path::Path) -> Result<(), String>,
+) -> Result<(), String> {
     let _creation_guard = crate::modules::instance_storage_cleanup::protect_instance_creation()?;
     let _lock = MINIMAX_CODE_INSTANCE_STORE_LOCK
         .lock()
@@ -319,7 +326,7 @@ pub fn delete_instance(instance_id: &str) -> Result<(), String> {
 
     if !user_data_dir.trim().is_empty() {
         let dir_path = PathBuf::from(&user_data_dir);
-        modules::instance::delete_instance_directory(&dir_path)?;
+        delete_directory(&dir_path)?;
     }
 
     store.instances.remove(index);
@@ -702,4 +709,110 @@ fn namespace_matches_scope(auth_file: &std::path::Path, scope: &MinimaxCodeAuthS
     };
     env_dir.file_name().and_then(|name| name.to_str()) == Some(scope.build_env.as_str())
         && region_dir.file_name().and_then(|name| name.to_str()) == Some(scope.region.as_str())
+}
+
+#[cfg(test)]
+mod minimax_code_instance_tests {
+    use super::*;
+
+    #[test]
+    fn create_and_delete_empty_instance_uses_managed_root() {
+        const FIXTURE_ROOT: &str = "COCKPIT_MINIMAX_INSTANCE_TEST_ROOT";
+        let Some(temp_root) = std::env::var_os(FIXTURE_ROOT).map(PathBuf::from) else {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let name = format!(
+                "{}::create_and_delete_empty_instance_uses_managed_root",
+                module_path!().split_once("::").unwrap().1,
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name])
+                .env(FIXTURE_ROOT, &root)
+                .env("COCKPIT_TOOLS_TEST_DATA_DIR", &root)
+                .env("COCKPIT_TOOLS_DATA_DIR", &root)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        };
+
+        let root = get_default_instances_root_dir().expect("managed root");
+        assert_eq!(
+            root,
+            temp_root.join("instances").join("minimax_code"),
+            "受管实例根应跟随 COCKPIT_TOOLS_DATA_DIR"
+        );
+        let instance_dir = root.join(format!("test-{}", Uuid::new_v4().simple()));
+
+        let instance = create_instance(CreateInstanceParams {
+            name: "managed-round-trip".to_string(),
+            user_data_dir: instance_dir.to_string_lossy().to_string(),
+            working_dir: None,
+            extra_args: String::new(),
+            bind_account_id: None,
+            copy_source_instance_id: None,
+            init_mode: Some("empty".to_string()),
+        })
+        .expect("create instance");
+
+        assert!(instance_dir.is_dir(), "empty 模式应创建实例 data root");
+        assert!(instance.bind_account_id.is_none());
+        assert!(
+            load_instance_store()
+                .expect("load store")
+                .instances
+                .iter()
+                .any(|item| item.id == instance.id),
+            "新实例应写入实例存储"
+        );
+
+        let marker = "instance contents";
+        fs::write(instance_dir.join("fixture.txt"), marker).expect("write instance contents");
+        let error = delete_instance_with(&instance.id, |path| {
+            modules::instance::delete_instance_directory_with_trash(path, |_| {
+                Err("fixture trash failure".to_string())
+            })
+        })
+        .expect_err("trash failure must propagate");
+        assert_eq!(error, "fixture trash failure");
+        assert!(instance_dir.is_dir(), "失败后应保留实例目录");
+        assert!(
+            load_instance_store()
+                .expect("reload after failure")
+                .instances
+                .iter()
+                .any(|item| item.id == instance.id),
+            "失败后应保留实例登记"
+        );
+
+        // Only replace the OS trash operation; retain ownership checks and store updates.
+        let trash_dir = temp_root.join("trash");
+        fs::create_dir(&trash_dir).expect("create fixture trash");
+        let trashed_instance = trash_dir.join(&instance.id);
+        delete_instance_with(&instance.id, |path| {
+            modules::instance::delete_instance_directory_with_trash(path, |source| {
+                fs::rename(source, &trashed_instance).map_err(|error| error.to_string())
+            })
+        })
+        .expect("delete instance");
+        assert_eq!(
+            fs::read_to_string(trashed_instance.join("fixture.txt"))
+                .expect("read trashed instance contents"),
+            marker
+        );
+        assert!(!instance_dir.exists(), "删除实例应移除其 data root");
+        assert!(
+            !load_instance_store()
+                .expect("reload")
+                .instances
+                .iter()
+                .any(|item| item.id == instance.id),
+            "删除后实例不应仍存在于存储中"
+        );
+    }
 }

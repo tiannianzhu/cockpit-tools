@@ -42,6 +42,7 @@ async function harness() {
     '../utils/codexSessionFilters': sessionFilters,
     '../utils/codexSessionPresentation': sessionPresentation,
     '../ModalErrorMessage': { ModalErrorMessage: 'error', useModalErrorState: () => error },
+    '../ResponsiveDisclosure': { ResponsiveDisclosure: 'responsive-disclosure' },
     '../SingleSelectDropdown': { SingleSelectDropdown: 'dropdown' },
     '../../stores/useSshServerStore': { useSshServerStore: (selector: any) => selector(sshStore) },
     './CodexSessionList': sessionListModule,
@@ -81,7 +82,7 @@ async function harness() {
     };
     const local = findLocal(app);
     assert.ok(local, 'local host view must render');
-    return renderComponents(local.type());
+    return renderComponents(local.type(local.props));
   });
   await settlePromises(); h.flush(); await settlePromises();
   const rendered = () => nodes(h.flush());
