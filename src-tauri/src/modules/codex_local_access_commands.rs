@@ -1954,7 +1954,7 @@ pub async fn set_local_access_enabled(enabled: bool) -> Result<CodexLocalAccessS
                         return Err("恢复客户端配置已超时或被新的启停操作替代，请重试".to_string());
                     }
                     Ok(())
-                }, true)
+                }, true, None)
             });
             let restore_result = match timeout(Duration::from_secs(30), restore_worker).await {
                 Ok(result) => result
@@ -1963,6 +1963,13 @@ pub async fn set_local_access_enabled(enabled: bool) -> Result<CodexLocalAccessS
                 Err(_) => Err("恢复客户端配置超时，请重试".to_string()),
             };
             let project_state_deferred = restore_result.as_ref().copied().unwrap_or(false);
+            // A workspace conflict leaves that profile untouched, but the service
+            // is already disabled and T3 still needs its proxy settings reconciled.
+            if restore_result.as_ref().is_err_and(|error| {
+                error.starts_with(codex_account::OAUTH_WORKSPACE_MISMATCH)
+            }) {
+                crate::modules::t3code_provider_bindings::schedule_codex_proxy_sync();
+            }
             finish_local_access_disable(gateway_result, || restore_result.map(|_| ()))?;
             let mut state = snapshot_state_without_gateway_reload().await?;
             state.project_state_deferred = project_state_deferred;

@@ -134,6 +134,7 @@ async fn perform_managed_token_refresh(
                     |current| {
                         current.requires_reauth = true;
                         current.reauth_reason = Some(user_error.clone());
+                        Ok(())
                     },
                 )?;
                 if !marked {
@@ -156,6 +157,7 @@ async fn validate_managed_account_for_client_locked(
     {
         return Ok(account);
     }
+    validate_account_oauth_workspace(&account)?;
     if let Err(error) = clear_stale_id_token_reauth(&mut account) {
         logger::log_warn(&format!(
             "清理旧版 id_token 重登标记失败，继续执行本地凭据校验: account_id={}, error={}",
@@ -408,11 +410,23 @@ pub(crate) enum CodexKeepaliveOutcome {
 }
 
 fn default_profile_uses_keepalive_token(profile: &Path, refresh_token: &str) -> bool {
-    !refresh_token.trim().is_empty()
-        && read_official_oauth_tokens(profile)
-            .and_then(|tokens| tokens.refresh_token)
-            .as_deref()
-            == Some(refresh_token)
+    if refresh_token.trim().is_empty() {
+        return false;
+    }
+    // Workspace validation can reject a snapshot while the official profile
+    // still holds the same rotating refresh token.
+    read_configured_codex_auth_value(profile)
+        .ok()
+        .flatten()
+        .is_some_and(|auth| {
+            let auth_mode = auth.get("auth_mode").and_then(serde_json::Value::as_str);
+            !is_auth_mode_apikey(auth_mode)
+                && !is_auth_mode_agent_identity(auth_mode)
+                && auth
+                    .pointer("/tokens/refresh_token")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(refresh_token)
+        })
 }
 
 pub(crate) async fn keepalive_managed_account(
@@ -1161,4 +1175,48 @@ where
     // 目标凭据已经通过检查并在账号库中落稳，才关闭旧运行态并提交到官方目录。
     before_commit().await?;
     commit_account_switch_locked(account_id, prepared).await
+}
+
+#[cfg(test)]
+mod keepalive_profile_tests {
+    use super::*;
+
+    #[test]
+    fn keepalive_defers_for_a_shared_refresh_token_in_a_conflicting_workspace_profile() {
+        const SHARED_REFRESH: &str = "shared-fixture-refresh";
+        let profile = tempfile::tempdir().unwrap();
+        fs::write(
+            get_config_toml_path(profile.path()),
+            "cli_auth_credentials_store = \"file\"\n",
+        )
+        .unwrap();
+        let payload = serde_json::json!({
+            "email": "same-user@example.test",
+            "https://api.openai.com/auth": {"chatgpt_account_id": "fixture-pro"},
+        });
+        let token = format!("e30.{}.fixture", URL_SAFE_NO_PAD.encode(payload.to_string()));
+        let auth_path = profile.path().join("auth.json");
+        let mut auth = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "account_id": "fixture-business",
+            "tokens": {
+                "account_id": "fixture-pro",
+                "access_token": token,
+                "id_token": token,
+                "refresh_token": SHARED_REFRESH,
+            },
+        });
+        fs::write(&auth_path, auth.to_string()).unwrap();
+
+        assert!(read_official_oauth_tokens(profile.path()).is_none());
+        assert!(default_profile_uses_keepalive_token(profile.path(), SHARED_REFRESH));
+        assert!(!default_profile_uses_keepalive_token(
+            profile.path(),
+            "different-fixture-refresh"
+        ));
+
+        auth["tokens"].as_object_mut().unwrap().remove("refresh_token");
+        fs::write(auth_path, auth.to_string()).unwrap();
+        assert!(!default_profile_uses_keepalive_token(profile.path(), SHARED_REFRESH));
+    }
 }

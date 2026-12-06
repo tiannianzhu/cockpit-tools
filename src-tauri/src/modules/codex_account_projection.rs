@@ -195,6 +195,7 @@ fn build_auth_file_value(account: &CodexAccount) -> Result<serde_json::Value, St
                 extract_chatgpt_account_id_from_access_token(&account.tokens.access_token)
             }),
         }),
+        declared_account_id: None,
         agent_identity: None,
         personal_access_token: None,
         last_refresh,
@@ -583,36 +584,112 @@ pub(crate) fn preserve_owned_oauth_auth_for_runtime(
     Ok(true)
 }
 
+fn load_oauth_backup_for_restore(
+    mut backup_file: CodexAuthFile,
+) -> Result<Option<(LocalCodexOAuthSnapshot, Option<OAuthWorkspace>)>, String> {
+    let Some(tokens) = backup_file.tokens.as_mut() else {
+        if let Some(access_token) = backup_file.personal_access_token.as_deref() {
+            let workspace = oauth_workspace_claims(access_token)?;
+            match validate_declared_oauth_workspace(
+                &workspace,
+                [backup_file.declared_account_id.as_deref(), None],
+            ) {
+                Ok(()) => {}
+                Err(error) if error == OAUTH_WORKSPACE_UNVERIFIED => {}
+                Err(error) => return Err(error),
+            }
+        }
+        return Ok(None);
+    };
+    let mut id_hint = oauth_workspace_claims(&tokens.id_token)?;
+    let bearer_workspace = oauth_token_workspace(&tokens.access_token, &tokens.id_token)?;
+    let legacy = bearer_workspace.account_id.is_none()
+        && (id_hint.account_id.is_some()
+            || (bearer_workspace.organization_id.is_none() && id_hint.organization_id.is_some()));
+    let outer_id = normalize_optional_ref(backup_file.declared_account_id.as_deref());
+    let nested_id = normalize_optional_ref(tokens.account_id.as_deref());
+    let declared_ids = [outer_id.as_deref(), nested_id.as_deref()];
+    if outer_id
+        .as_deref()
+        .zip(nested_id.as_deref())
+        .is_some_and(|(outer, nested)| outer != nested)
+    {
+        return Err(OAUTH_WORKSPACE_MISMATCH.into());
+    }
+    let workspace = if legacy { &id_hint } else { &bearer_workspace };
+    match validate_declared_oauth_workspace(workspace, declared_ids) {
+        Ok(()) => {}
+        Err(error) if error == OAUTH_WORKSPACE_UNVERIFIED => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    if legacy {
+        // Backup declarations can corroborate the ID-token hint. Any replacement
+        // credentials still need to prove that workspace with their own bearer.
+        backup_file.declared_account_id = None;
+        tokens.account_id = None;
+    }
+    id_hint.organization_id = bearer_workspace.organization_id.or(id_hint.organization_id);
+    Ok(load_local_oauth_snapshot_from_auth_file(backup_file)
+        .map(|backup| (backup, legacy.then_some(id_hint))))
+}
+
+fn oauth_tokens_match_backup_workspace(tokens: &CodexTokens, workspace: &OAuthWorkspace) -> bool {
+    oauth_token_workspace(&tokens.access_token, &tokens.id_token)
+        .is_ok_and(|observed| verify_oauth_workspace(workspace, &observed, &tokens.id_token).is_ok())
+}
+
 /// Restore identity from the backup without replaying an old refresh token when
 /// that same identity is still live here or has newer credentials in the account store.
 pub(crate) fn resolve_oauth_auth_backup_for_restore(
     backup_text: &str,
     current_text: Option<&str>,
 ) -> Result<String, String> {
-    let snapshot_from_text = |text: &str| {
-        serde_json::from_str::<CodexAuthFile>(text)
-            .ok()
-            .and_then(load_local_oauth_snapshot_from_auth_file)
-    };
-    let Some(backup) = snapshot_from_text(backup_text) else {
+    let Ok(backup_file) = serde_json::from_str::<CodexAuthFile>(backup_text) else {
         return Ok(backup_text.to_string());
     };
-    if let Some(current) = current_text.and_then(snapshot_from_text) {
-        if current.email.eq_ignore_ascii_case(&backup.email)
-            && current.account_id == backup.account_id
-            && current.organization_id == backup.organization_id
-            && current.user_id == backup.user_id
+    let Some((backup, legacy_workspace)) = load_oauth_backup_for_restore(backup_file)? else {
+        return Ok(backup_text.to_string());
+    };
+    if let Some(current_text) = current_text {
+        if serde_json::from_str::<CodexAuthFile>(current_text)
+            .ok()
+            .and_then(load_local_oauth_snapshot_from_auth_file)
+            .is_some_and(|current| {
+                current.email.eq_ignore_ascii_case(&backup.email)
+                    && current.user_id == backup.user_id
+                    && match &legacy_workspace {
+                        Some(workspace) => {
+                            oauth_tokens_match_backup_workspace(&current.tokens, workspace)
+                        }
+                        None => {
+                            current.account_id == backup.account_id
+                                && current.organization_id == backup.organization_id
+                        }
+                    }
+            })
         {
-            return Ok(current_text.unwrap_or(backup_text).to_string());
+            return Ok(current_text.to_string());
         }
     }
+    let backup_workspace = OAuthWorkspace {
+        account_id: backup.account_id.clone(),
+        organization_id: backup.organization_id.clone(),
+    };
+    let expected_workspace = legacy_workspace.as_ref().unwrap_or(&backup_workspace);
     let stored = load_account_index()
         .accounts
         .into_iter()
         .filter(|entry| entry.email.eq_ignore_ascii_case(&backup.email))
         .filter_map(|entry| load_account(&entry.id))
         .find(|account| {
-            !account.is_api_key_auth() && local_oauth_snapshot_matches_account(&backup, account)
+            !account.is_api_key_auth()
+                && !account.is_agent_identity_auth()
+                && match &legacy_workspace {
+                    Some(_) => account.email.eq_ignore_ascii_case(&backup.email),
+                    None => local_oauth_snapshot_matches_account(&backup, account),
+                }
+                && validate_account_oauth_workspace(account).is_ok()
+                && oauth_tokens_match_backup_workspace(&account.tokens, expected_workspace)
         });
     if let Some(account) = stored {
         if !should_accept_authority_snapshot(&account, &backup) {
@@ -772,7 +849,8 @@ fn write_auth_value_to_configured_store(
 }
 
 pub fn write_auth_file_to_dir(base_dir: &Path, account: &CodexAccount) -> Result<(), String> {
-    write_auth_file_to_dir_with_after_commit(base_dir, account, || {}, true)
+    let account = resolve_account_for_bundle_write(account)?;
+    write_auth_file_to_dir_with_after_commit(base_dir, &account, || {}, true)
 }
 
 fn write_auth_file_to_dir_with_after_commit(
@@ -867,11 +945,9 @@ fn write_auth_file_to_dir_with_after_commit_and_bridge(
     Ok(())
 }
 
-fn resolve_account_for_bundle_write(
-    base_dir: &Path,
-    account: &CodexAccount,
-) -> Result<CodexAccount, String> {
-    let _ = base_dir;
+fn resolve_account_for_bundle_write(account: &CodexAccount) -> Result<CodexAccount, String> {
+    // Validate against the selected account before deriving any metadata from its tokens.
+    validate_account_oauth_workspace(account)?;
     let mut resolved = account.clone();
     if resolved.is_api_key_auth()
         || resolved.agent_identity.is_some()
@@ -880,26 +956,13 @@ fn resolve_account_for_bundle_write(
         return Ok(resolved);
     }
 
-    let (_, _, _, _, id_token_account_id, _) = extract_user_info(&resolved.tokens.id_token)
+    extract_user_info(&resolved.tokens.id_token)
         .map_err(|error| format!("Codex OAuth id_token 无法解析，已取消写入: {}", error))?;
-    let access_token_account_id =
-        extract_chatgpt_account_id_from_access_token(&resolved.tokens.access_token);
-    if let (Some(id_account_id), Some(access_account_id)) = (
-        id_token_account_id.as_deref(),
-        access_token_account_id.as_deref(),
-    ) {
-        if id_account_id != access_account_id {
-            return Err(format!(
-                "Codex OAuth 授权账号不一致，已取消写入: id_token_account_id={}, access_token_account_id={}",
-                id_account_id, access_account_id
-            ));
-        }
-    }
 
-    // Derive account/workspace metadata from the token pair immediately before serialization.
-    // This prevents stale library metadata from producing a valid access token combined with an
-    // old ChatGPT-Account-Id, which the desktop cloud-config request treats as a relogin error.
     sync_identity_from_tokens(&mut resolved);
+    // An ID-token-only claim cannot supply a workspace ID for the bearer.
+    resolved.account_id = extract_chatgpt_account_id_from_access_token(&account.tokens.access_token)
+        .or_else(|| normalize_optional_ref(account.account_id.as_deref()));
     Ok(resolved)
 }
 
@@ -970,7 +1033,7 @@ fn write_prepared_account_bundle(
 ) -> Result<(), String> {
     reject_chatgpt_plan_client_injection(account)?;
     reject_workbuddy_client_injection(account)?;
-    let account = resolve_account_for_bundle_write(base_dir, account)?;
+    let account = resolve_account_for_bundle_write(account)?;
     write_auth_file_to_dir_with_after_commit(
         base_dir,
         &account,
@@ -1091,6 +1154,7 @@ pub(crate) fn write_api_key_account_bundle_with_oauth_to_dir(
     }
 
     if oauth_account.tokens.id_token.trim().is_empty() {
+        validate_account_oauth_workspace(oauth_account)?;
         write_prepared_account_bundle_to_dir(base_dir, api_key_account)?;
         logger::log_info(&format!(
             "[Codex切号] 已写入 API Key 账号配置，绑定 OAuth 缺少 id_token，跳过 OAuth 登录态投影: api_account_id={}, oauth_account_id={}, target_dir={}",
@@ -1145,11 +1209,9 @@ pub fn write_account_bundle_to_dir(base_dir: &Path, account: &CodexAccount) -> R
                 &oauth_account,
             );
         }
-        return write_prepared_account_bundle_to_dir(base_dir, account);
     }
 
-    let account = resolve_account_for_bundle_write(base_dir, account)?;
-    write_prepared_account_bundle_to_dir(base_dir, &account)
+    write_prepared_account_bundle_to_dir(base_dir, account)
 }
 
 /// File entry inside a remote Codex projection bundle (#1404 full SSH sync).
@@ -1194,14 +1256,10 @@ fn prepare_remote_projection_config(
     existing_config_toml: Option<&str>,
     builtin_openai_relay: bool,
 ) -> Result<(), String> {
-    let _ = builtin_openai_relay;
     let mut config = crate::modules::codex_config_format::read_codex_config_doc_from_str(
         existing_config_toml.unwrap_or_default(),
     )
     .map_err(|_| "无法解析远端 Codex 配置")?;
-    // The remote app-server must always read the uploaded auth.json even if the remote host
-    // has an OS keyring, and local temporary bundle building must never touch the host keychain (#3495).
-    config[CODEX_CONFIG_CLI_AUTH_CREDENTIALS_STORE_KEY] = value("file");
     if crate::modules::codex_local_access::is_local_access_runtime_account_id(&account.id) {
         if let Some(providers) = config
             .get_mut(CODEX_CONFIG_MODEL_PROVIDERS_KEY)
@@ -1209,7 +1267,20 @@ fn prepare_remote_projection_config(
         {
             providers.remove(CODEX_RUNTIME_MODEL_PROVIDER_ID);
         }
+    } else if builtin_openai_relay {
+        if config.get("forced_chatgpt_workspace_id").is_some() {
+            return Err("远端 Codex 配置强制使用指定工作区，已中止同步".to_string());
+        }
+        // An SSH bundle must be written and read back as auth.json.
+        if config.get(CODEX_CONFIG_CLI_AUTH_CREDENTIALS_STORE_KEY)
+            .is_some_and(|mode| mode.as_str() != Some("file"))
+        {
+            return Err("远端 Codex 配置未使用文件保存凭据，已中止同步".to_string());
+        }
     }
+    // The remote app-server must always read the uploaded auth.json even if the remote host
+    // has an OS keyring, and local temporary bundle building must never touch the host keychain (#3495).
+    config[CODEX_CONFIG_CLI_AUTH_CREDENTIALS_STORE_KEY] = value("file");
     let config = crate::modules::codex_config_format::codex_config_doc_to_string(&mut config);
     crate::modules::atomic_write::write_string_atomic(config_path, &config)
 }
@@ -1704,4 +1775,156 @@ fn renderer_project_owner_from_auth(
         }
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod oauth_workspace_projection_tests {
+    use super::*;
+
+    const EMAIL: &str = "same-user@example.test";
+    const BUSINESS: &str = "business-workspace";
+    const PRO: &str = "personal-workspace";
+    const EXISTING_AUTH: &str = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"existing-fixture"}"#;
+    const EXISTING_CONFIG: &str =
+        "cli_auth_credentials_store = \"file\"\nforced_login_method = \"api\"\n";
+
+    fn oauth_token(account_id: Option<&str>, organization_id: Option<&str>) -> String {
+        let payload = serde_json::json!({
+            "email": EMAIL,
+            "https://api.openai.com/auth": {
+                "account_id": account_id,
+                "organization_id": organization_id,
+                "chatgpt_user_id": "same-user",
+            }
+        });
+        format!("e30.{}.fixture", URL_SAFE_NO_PAD.encode(payload.to_string()))
+    }
+
+    fn selected_business_account(token_workspace: &str) -> CodexAccount {
+        let token = oauth_token(Some(token_workspace), None);
+        let mut account = CodexAccount::new(
+            "business-fixture".into(),
+            EMAIL.into(),
+            CodexTokens {
+                id_token: token.clone(),
+                access_token: token,
+                refresh_token: Some("refresh-fixture".into()),
+            },
+        );
+        account.account_id = Some(BUSINESS.into());
+        account.user_id = Some("same-user".into());
+        account
+    }
+
+    fn profile() -> tempfile::TempDir {
+        let profile = tempfile::tempdir().unwrap();
+        fs::write(profile.path().join("auth.json"), EXISTING_AUTH).unwrap();
+        fs::write(get_config_toml_path(profile.path()), EXISTING_CONFIG).unwrap();
+        profile
+    }
+
+    fn assert_workspace_rejected(write: impl FnOnce(&Path, &CodexAccount) -> Result<(), String>) {
+        let profile = profile();
+        let path = profile.path();
+        let result = write(path, &selected_business_account(PRO));
+
+        assert_eq!(
+            fs::read_to_string(path.join("auth.json")).unwrap(),
+            EXISTING_AUTH
+        );
+        assert_eq!(
+            fs::read_to_string(get_config_toml_path(path)).unwrap(),
+            EXISTING_CONFIG
+        );
+        assert!(!projection_path_for_dir(path).exists());
+        let error = result.expect_err("Pro OAuth credentials must not be written as Business");
+        assert!(
+            error.starts_with("CODEX_OAUTH_WORKSPACE_MISMATCH"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn prepared_bundle_rejects_pro_credentials_for_business() {
+        assert_workspace_rejected(write_prepared_account_bundle_to_dir);
+    }
+
+    #[test]
+    fn direct_auth_writer_rejects_pro_credentials_for_business() {
+        assert_workspace_rejected(write_auth_file_to_dir);
+    }
+
+    #[test]
+    fn bound_oauth_rejects_pro_credentials_for_business_before_provider_changes() {
+        assert_workspace_rejected(|path, oauth_account| {
+            let mut api_account = CodexAccount::new_api_key(
+                "api-fixture".into(),
+                "api-fixture".into(),
+                "key-fixture".into(),
+                CodexApiProviderMode::OpenaiBuiltin,
+                None,
+                None,
+                None,
+                Vec::new(),
+            );
+            api_account.bound_oauth_account_id = Some(oauth_account.id.clone());
+            write_api_key_account_bundle_with_oauth_to_dir(path, &api_account, oauth_account)
+        });
+    }
+
+    #[test]
+    fn prepared_bundle_writes_credentials_for_the_selected_workspace() {
+        let profile = profile();
+        let account = selected_business_account(BUSINESS);
+        write_prepared_account_bundle_to_dir(profile.path(), &account).unwrap();
+
+        let auth = read_configured_codex_auth_value(profile.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(auth["tokens"]["account_id"], BUSINESS);
+        assert_eq!(auth["tokens"]["access_token"], account.tokens.access_token);
+        assert_eq!(
+            read_managed_projection_account_id_from_dir(profile.path()).as_deref(),
+            Some(account.id.as_str())
+        );
+    }
+
+    #[test]
+    fn personal_access_token_projection_does_not_assert_its_routing_hint() {
+        let profile = profile();
+        let mut account = selected_business_account(BUSINESS);
+        account.tokens = CodexTokens {
+            access_token: "at-offline-fixture".into(),
+            id_token: String::new(),
+            refresh_token: None,
+        };
+        write_prepared_account_bundle_to_dir(profile.path(), &account).unwrap();
+
+        let auth = read_configured_codex_auth_value(profile.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(auth["personal_access_token"], account.tokens.access_token);
+        assert!(auth.get("tokens").is_none());
+        assert!(auth.get("account_id").is_none());
+    }
+
+    #[test]
+    fn organization_only_credentials_do_not_project_an_id_only_workspace() {
+        let profile = profile();
+        let mut account = selected_business_account(BUSINESS);
+        account.account_id = None;
+        account.organization_id = Some("organization-fixture".into());
+        account.tokens.access_token = oauth_token(None, account.organization_id.as_deref());
+        account.tokens.id_token = oauth_token(
+            Some("id-only-workspace"),
+            account.organization_id.as_deref(),
+        );
+        write_prepared_account_bundle_to_dir(profile.path(), &account).unwrap();
+
+        let auth = read_configured_codex_auth_value(profile.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(auth["tokens"]["access_token"], account.tokens.access_token);
+        assert!(auth["tokens"].get("account_id").is_none());
+    }
 }

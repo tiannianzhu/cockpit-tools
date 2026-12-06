@@ -9,7 +9,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -1182,8 +1182,12 @@ impl AuthSnapshot {
     }
 
     fn read(account: &CodexAccount) -> Result<Self, String> {
+        Self::from_file(account, &codex_account::get_codex_home().join("auth.json"))
+    }
+
+    fn from_file(account: &CodexAccount, auth_path: &Path) -> Result<Self, String> {
         validate_auth_only_account(account)?;
-        let bytes = std::fs::read(codex_account::get_codex_home().join("auth.json"))
+        let bytes = std::fs::read(auth_path)
             .map_err(|_| "Cannot read current local Codex auth.json".to_string())?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|_| "Current local Codex auth.json is invalid JSON".to_string())?;
@@ -1215,6 +1219,7 @@ impl AuthSnapshot {
                     .to_string(),
             );
         }
+        codex_account::validate_oauth_auth_for_account(account, &value)?;
         Ok(Self {
             account_id: account.id.clone(),
             account_email: account.email.clone(),
@@ -1247,6 +1252,7 @@ impl AuthSnapshot {
             if access.is_empty() {
                 return Err("Stored OAuth account has no access token".into());
             }
+            codex_account::validate_account_oauth_workspace(account)?;
             let refresh = account.tokens.refresh_token.as_deref().unwrap_or("").trim();
             if account.tokens.id_token.trim().is_empty() && refresh.is_empty() {
                 serde_json::json!({"OPENAI_API_KEY": null, "personal_access_token": access})
@@ -1797,6 +1803,7 @@ pub async fn switch_account(
 mod tests {
     use super::*;
     use crate::models::codex::CodexTokens;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     #[test]
     fn resolved_address_uses_ssh_config_fields_and_formats_ipv6() {
@@ -1929,24 +1936,151 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stored_oauth_snapshot_uses_library_credentials_without_local_profile() {
+    const OAUTH_FIXTURE_EMAIL: &str = "person@example.test";
+
+    fn workspace_token(workspace: &str) -> String {
+        let claims = serde_json::json!({
+            "email": OAUTH_FIXTURE_EMAIL,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": workspace,
+                "chatgpt_user_id": "fixture-user",
+            },
+        });
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+        format!("e30.{payload}.fixture")
+    }
+
+    fn oauth_account_fixture() -> CodexAccount {
         let mut account = CodexAccount::new(
             "library-entry".into(),
-            "person@example.test".into(),
+            OAUTH_FIXTURE_EMAIL.into(),
             CodexTokens {
-                id_token: "id-fixture".into(),
-                access_token: "access-fixture".into(),
+                id_token: workspace_token("workspace-business"),
+                access_token: workspace_token("workspace-business"),
                 refresh_token: Some("refresh-fixture".into()),
             },
         );
-        account.account_id = Some("official-id".into());
+        account.account_id = Some("workspace-business".into());
+        account.user_id = Some("fixture-user".into());
+        account
+    }
+
+    #[test]
+    fn stored_oauth_snapshot_uses_library_credentials_without_local_profile() {
+        let account = oauth_account_fixture();
         let snapshot = AuthSnapshot::from_stored_account(&account).unwrap();
         let auth: serde_json::Value = serde_json::from_slice(&snapshot.bytes).unwrap();
         assert_eq!(auth["auth_mode"], "chatgpt");
-        assert_eq!(auth["tokens"]["account_id"], "official-id");
-        assert_eq!(auth["tokens"]["access_token"], "access-fixture");
+        assert_eq!(auth["tokens"]["account_id"], "workspace-business");
+        assert_eq!(auth["tokens"]["access_token"], account.tokens.access_token);
         assert_eq!(snapshot.account_id, "library-entry");
+    }
+
+    #[test]
+    fn stored_oauth_snapshot_rejects_same_email_tokens_from_another_workspace() {
+        let mut account = oauth_account_fixture();
+        account.tokens.id_token = workspace_token("workspace-pro");
+        account.tokens.access_token = workspace_token("workspace-pro");
+
+        let error = AuthSnapshot::from_stored_account(&account).err().unwrap();
+        assert!(error.starts_with("CODEX_OAUTH_WORKSPACE_MISMATCH"));
+    }
+
+    #[test]
+    fn local_oauth_snapshot_requires_workspace_agreement_when_access_tokens_match() {
+        let account = oauth_account_fixture();
+        let profile = tempfile::tempdir().unwrap();
+        let auth_path = profile.path().join("auth.json");
+        let mut auth = serde_json::json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "account_id": "workspace-business",
+                "access_token": account.tokens.access_token,
+                "id_token": workspace_token("workspace-business"),
+                "refresh_token": "refresh-fixture",
+            },
+        });
+        let clean_bytes = serde_json::to_vec(&auth).unwrap();
+        std::fs::write(&auth_path, &clean_bytes).unwrap();
+        assert_eq!(
+            AuthSnapshot::from_file(&account, &auth_path).unwrap().bytes,
+            clean_bytes
+        );
+
+        auth["tokens"]["id_token"] = workspace_token("workspace-pro").into();
+        std::fs::write(&auth_path, serde_json::to_vec(&auth).unwrap()).unwrap();
+        let error = AuthSnapshot::from_file(&account, &auth_path).err().unwrap();
+        assert!(error.starts_with("CODEX_OAUTH_WORKSPACE_MISMATCH"));
+
+        auth["tokens"]["id_token"] = workspace_token("workspace-business").into();
+        auth["tokens"]["account_id"] = "workspace-pro".into();
+        std::fs::write(&auth_path, serde_json::to_vec(&auth).unwrap()).unwrap();
+        let error = AuthSnapshot::from_file(&account, &auth_path).err().unwrap();
+        assert!(error.starts_with("CODEX_OAUTH_WORKSPACE_MISMATCH"));
+    }
+
+    fn personal_access_token_account_fixture() -> CodexAccount {
+        let workspace_id = "workspace-personal";
+        let storage_id = format!(
+            "codex_{:x}",
+            md5::compute(format!("{OAUTH_FIXTURE_EMAIL}|{workspace_id}"))
+        );
+        let mut account = CodexAccount::new(
+            storage_id,
+            OAUTH_FIXTURE_EMAIL.into(),
+            CodexTokens {
+                id_token: String::new(),
+                access_token: "at-standalone-ssh-fixture".into(),
+                refresh_token: None,
+            },
+        );
+        account.account_id = Some(workspace_id.into());
+        account
+    }
+
+    #[test]
+    fn stored_personal_access_token_snapshot_omits_saved_workspace_hint() {
+        let account = personal_access_token_account_fixture();
+        let snapshot = AuthSnapshot::from_stored_account(&account).unwrap();
+        let auth: serde_json::Value = serde_json::from_slice(&snapshot.bytes).unwrap();
+        assert_eq!(
+            auth,
+            serde_json::json!({
+                "OPENAI_API_KEY": null,
+                "personal_access_token": "at-standalone-ssh-fixture",
+            })
+        );
+    }
+
+    #[test]
+    fn local_personal_access_token_snapshot_requires_the_same_standalone_credential() {
+        let account = personal_access_token_account_fixture();
+        let profile = tempfile::tempdir().unwrap();
+        let auth_path = profile.path().join("auth.json");
+        let standalone = br#"{"personal_access_token":"at-standalone-ssh-fixture"}"#;
+        std::fs::write(&auth_path, standalone).unwrap();
+        assert_eq!(
+            AuthSnapshot::from_file(&account, &auth_path).unwrap().bytes,
+            standalone
+        );
+
+        for (reason, invalid_auth) in [
+            (
+                "different bearer",
+                br#"{"personal_access_token":"at-other-ssh-fixture"}"#.as_slice(),
+            ),
+            (
+                "bearer in a token envelope",
+                br#"{"tokens":{"id_token":"","access_token":"at-standalone-ssh-fixture"}}"#.as_slice(),
+            ),
+            (
+                "competing authentication modes",
+                br#"{"personal_access_token":"at-standalone-ssh-fixture","OPENAI_API_KEY":"fixture-key"}"#.as_slice(),
+            ),
+        ] {
+            std::fs::write(&auth_path, invalid_auth).unwrap();
+            assert!(AuthSnapshot::from_file(&account, &auth_path).is_err(), "{reason}");
+        }
     }
 
     #[test]

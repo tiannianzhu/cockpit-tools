@@ -1049,7 +1049,7 @@ fn detect_codex_binding(
             && item.email.eq_ignore_ascii_case(&identity.email)
             && match (&item.workspace_id, &identity.account_id) {
                 (Some(expected), Some(observed)) => expected == observed,
-                (None, None) => true,
+                (None, None) => identity.id_token_account_id.is_none(),
                 _ => false,
             }
     };
@@ -1058,6 +1058,56 @@ fn detect_codex_binding(
         .cloned()
         .or_else(|| unique_account(candidates.iter().filter(matches).cloned()));
     (account, Some(identity.email))
+}
+
+#[cfg(test)]
+mod codex_binding_workspace_tests {
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    #[test]
+    fn id_token_workspace_prevents_falling_back_to_a_workspace_less_account() {
+        let profile = tempfile::tempdir().unwrap();
+        let email = "same-user@example.test";
+        let candidate: T3CodeBindableAccountView = serde_json::from_value(json!({
+            "id": "legacy-business",
+            "driver": DRIVER_CODEX,
+            "email": email,
+            "planBadge": "Business",
+            "authMode": "oauth",
+            "isApiService": false,
+            "windows": [],
+        }))
+        .unwrap();
+        let token = |workspace: Option<&str>| {
+            let payload = json!({
+                "email": email,
+                "https://api.openai.com/auth": {"chatgpt_account_id": workspace},
+            });
+            format!("e30.{}.fixture", URL_SAFE_NO_PAD.encode(payload.to_string()))
+        };
+        let write_auth = |id_workspace| {
+            fs::write(
+                profile.path().join("auth.json"),
+                json!({"auth_mode": "chatgpt", "tokens": {
+                    "access_token": token(None),
+                    "id_token": token(id_workspace),
+                    "refresh_token": "fixture-refresh",
+                }})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_auth(Some("pro-workspace"));
+        let (bound, email_hint) =
+            detect_codex_binding(profile.path(), Some(&candidate), std::slice::from_ref(&candidate));
+        assert!(bound.is_none());
+        assert_eq!(email_hint.as_deref(), Some(email));
+
+        write_auth(None);
+        let (bound, _) = detect_codex_binding(profile.path(), Some(&candidate), &[]);
+        assert_eq!(bound.unwrap().id, candidate.id);
+    }
 }
 
 fn detect_claude_binding(

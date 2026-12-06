@@ -515,6 +515,9 @@ pub struct CodexAuthFile {
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<CodexAuthTokens>,
+    /// Some auth files also declare a workspace outside the token envelope.
+    #[serde(default, rename = "account_id", skip_serializing)]
+    pub declared_account_id: Option<String>,
     #[serde(
         default,
         alias = "agentIdentity",

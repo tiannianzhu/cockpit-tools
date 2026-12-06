@@ -1144,7 +1144,7 @@ pub async fn prepare_local_access_for_bound_profile_dir(
     };
 
     if !collection.enabled {
-        restore_takeover_profiles_after_disable(&collection)?;
+        restore_takeover_profile_after_disable(&collection, profile_dir)?;
         return Ok(false);
     }
 

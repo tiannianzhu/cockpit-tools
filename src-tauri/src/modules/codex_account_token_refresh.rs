@@ -740,6 +740,10 @@ pub fn extract_chatgpt_account_id_from_access_token(access_token: &str) -> Optio
 pub fn extract_chatgpt_organization_id_from_access_token(access_token: &str) -> Option<String> {
     let payload = decode_jwt_payload_value(access_token)?;
     let auth_data = payload.get("https://api.openai.com/auth")?;
+    extract_chatgpt_organization_id_from_auth_claims(auth_data)
+}
+
+fn extract_chatgpt_organization_id_from_auth_claims(auth_data: &serde_json::Value) -> Option<String> {
     const ORG_KEYS: [&str; 6] = [
         "organization_id",
         "chatgpt_organization_id",
@@ -927,7 +931,7 @@ fn update_account_after_refresh_if_current<F>(
     update: F,
 ) -> Result<(CodexAccount, bool), String>
 where
-    F: FnOnce(&mut CodexAccount),
+    F: FnOnce(&mut CodexAccount) -> Result<(), String>,
 {
     let _guard = CODEX_ACCOUNT_MUTATION_LOCK
         .lock()
@@ -942,7 +946,7 @@ where
         return Ok((current, false));
     }
     let previous_expiry = current.subscription_active_until.clone();
-    update(&mut current);
+    update(&mut current)?;
     save_account_with_tombstone_guard(&current)?;
     sync_token_subscription_index(previous_expiry.as_deref(), &current);
     Ok((current, true))
@@ -976,9 +980,15 @@ fn persist_refreshed_account(
     tokens: CodexTokens,
 ) -> Result<(CodexAccount, bool), String> {
     update_account_after_refresh_if_current(expected, |current| {
+        validate_oauth_tokens_for_account(current, &tokens)?;
         let previous = current.clone();
         current.tokens = tokens;
         sync_identity_from_tokens(current);
+        current.account_id = extract_chatgpt_account_id_from_access_token(&current.tokens.access_token)
+            .or_else(|| previous.account_id.clone());
+        current.organization_id =
+            extract_chatgpt_organization_id_from_access_token(&current.tokens.access_token)
+                .or_else(|| previous.organization_id.clone());
         if previous.subscription_query_last_success_at.is_some() {
             if subscription_workspace_unchanged(&previous, current) {
                 if crate::modules::codex_quota::has_confirmed_free_subscription(&previous) {
@@ -993,5 +1003,6 @@ fn persist_refreshed_account(
             }
         }
         mark_token_chain_updated(current);
+        Ok(())
     })
 }
