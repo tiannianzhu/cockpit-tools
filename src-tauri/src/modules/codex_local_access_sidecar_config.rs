@@ -1412,6 +1412,7 @@ fn apply_sidecar_installation_profile(
     account: &CodexAccount,
     value: &mut Value,
 ) -> Result<(), String> {
+    codex_account::validate_account_oauth_workspace(account)?;
     let profile = crate::modules::codex_api_identity::resolve(account)?;
     value["gatewayIdentity"] = serde_json::to_value(profile)
         .map_err(|_| "Account installation profile cannot be encoded".to_string())?;
@@ -2522,6 +2523,13 @@ fn prepare_sidecar_launch_config_in_dir_sync(
             return Err("WorkBuddy ACP Provider Gateway 仅支持 Native Rust 网关，不能写入 sidecar 配置".to_string());
         }
 
+        if let Err(error) = codex_account::validate_account_oauth_workspace(&account) {
+            logger::log_codex_api_warn(&format!(
+                "[CodexLocalAccess][sidecar] 跳过工作区校验失败的账号: account_id={}, {error}",
+                account.id
+            ));
+            continue;
+        }
         routing_accounts.insert(account.id.clone(), account.clone());
 
         if account.is_api_key_auth() {

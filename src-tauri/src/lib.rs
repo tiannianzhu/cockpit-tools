@@ -1167,7 +1167,6 @@ pub fn run() {
             commands::system::codex_ssh_delete_server,
             commands::system::codex_ssh_select_server,
             commands::system::codex_ssh_test_connection,
-            commands::system::codex_ssh_sync_current,
             commands::system::codex_managed_lb_provider_id,
             commands::system::save_refresh_interval_config,
             commands::system::save_tray_platform_layout,

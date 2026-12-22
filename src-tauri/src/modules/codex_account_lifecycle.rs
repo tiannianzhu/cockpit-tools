@@ -502,12 +502,12 @@ fn upsert_account_with_hints_and_reauth_target(
     let subscription_active_until = normalize_optional_value(
         subscription_active_until_hint.or(token_subscription_active_until),
     );
-    let account_id = normalize_optional_value(
+    let mut account_id = normalize_optional_value(
         extract_chatgpt_account_id_from_access_token(&tokens.access_token)
             .or(id_token_account_id)
             .or(account_id_hint),
     );
-    let organization_id = normalize_optional_value(
+    let mut organization_id = normalize_optional_value(
         extract_chatgpt_organization_id_from_access_token(&tokens.access_token)
             .or(id_token_org_id)
             .or(organization_id_hint),
@@ -520,7 +520,7 @@ fn upsert_account_with_hints_and_reauth_target(
         .lock()
         .map_err(|_| "Codex 账号写入锁已损坏".to_string())?;
     let mut index = read_saved_account_index()?.unwrap_or(initial_index);
-    let generated_id =
+    let mut generated_id =
         build_account_storage_id(&email, account_id.as_deref(), organization_id.as_deref());
     let reauth_target = resolve_reauth_target_account_id(
         reauth_target_account_id,
@@ -546,6 +546,22 @@ fn upsert_account_with_hints_and_reauth_target(
         .unwrap_or_else(|| generated_id.clone());
 
     let mut account = if let Some(mut acc) = load_account(&existing_id) {
+        // Email alone cannot authorize replacing a different workspace.
+        // Pending and legacy unbound accounts can still establish their first binding.
+        if has_reauth_target
+            && (acc.email.trim().is_empty() || acc.email.eq_ignore_ascii_case(&email))
+        {
+            let target = oauth_target_workspace(&acc)?;
+            let (bearer, id) = oauth_token_workspaces(&tokens.access_token, &tokens.id_token)?;
+            if target.account_id.is_some() || target.organization_id.is_some() {
+                verify_oauth_workspace(&target, &bearer, &id)?;
+                account_id = bearer.account_id;
+                organization_id = bearer.organization_id.or(target.organization_id);
+                generated_id = build_account_storage_id(
+                    &email, account_id.as_deref(), organization_id.as_deref(),
+                );
+            }
+        }
         // 更新现有账号
         tokens = retain_existing_refresh_token_if_missing(tokens, Some(&acc));
         acc.tokens = tokens;

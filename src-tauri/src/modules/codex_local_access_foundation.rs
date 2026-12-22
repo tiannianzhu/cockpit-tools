@@ -2043,16 +2043,19 @@ async fn prepare_direct_codex_account(account_id: &str) -> Result<CodexAccount, 
     if is_hidden_chatgpt_plan_member(account_id) {
         return Err("CHATGPT_PLAN_REAUTH_REQUIRED".into());
     }
-    if let Some(account) = codex_account::load_account(account_id).filter(|account| {
+    let account = if let Some(account) = codex_account::load_account(account_id).filter(|account| {
         account.requires_reauth
             && !account.is_api_key_auth()
             && !account.is_agent_identity_auth()
             && !account.is_web_session_auth()
             && !codex_oauth::is_token_expired(&account.tokens.access_token)
     }) {
-        return Ok(account);
-    }
-    Box::pin(codex_account::prepare_account_for_injection_from_store(account_id)).await
+        account
+    } else {
+        Box::pin(codex_account::prepare_account_for_injection_from_store(account_id)).await?
+    };
+    codex_account::validate_account_oauth_workspace(&account)?;
+    Ok(account)
 }
 
 fn sidecar_account_needs_background_refresh(account: &CodexAccount) -> bool {

@@ -3,6 +3,11 @@
 use super::*;
 use base64::Engine;
 
+fn fixture_token(workspace: &str) -> String {
+    let expiry = chrono::Utc::now().timestamp() + 86400;
+    codex_account::workspace_fixtures::token(Some(workspace), None, expiry)
+}
+
 fn fixture(
     reset: Option<i64>,
 ) -> (
@@ -31,11 +36,7 @@ fn fixture(
         "pool-a".into(),
         "fixture@example.invalid".into(),
         crate::models::codex::CodexTokens {
-            access_token: format!(
-                "e30.{}.fixture",
-                base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .encode(json!({"exp": chrono::Utc::now().timestamp() + 86400}).to_string())
-            ),
+            access_token: fixture_token("fixture-workspace"),
             refresh_token: None,
             id_token: "fixture-id".into(),
         },
@@ -714,6 +715,52 @@ fn isolated_owner_test_dir(test_path: &str) -> Option<PathBuf> {
     let data_dir = PathBuf::from(data_dir);
     assert_eq!(crate::modules::account::get_data_dir().unwrap(), data_dir);
     Some(data_dir)
+}
+
+#[tokio::test]
+async fn api_service_rejects_foreign_workspace() {
+    let Some(_root) = isolated_owner_test_dir(concat!(
+        module_path!(), "::api_service_rejects_foreign_workspace"
+    )) else { return };
+    let (dir, host, _) = fixture(None);
+    let mut account = host.account_overrides["pool-a"].clone();
+    account.account_id = Some("another-workspace".into());
+    let mismatch = codex_account::OAUTH_WORKSPACE_MISMATCH;
+    for requires_reauth in [false, true] {
+        account.requires_reauth = requires_reauth;
+        codex_account::save_account(&account).unwrap();
+        let direct = prepare_direct_codex_account(&account.id).await;
+        assert_eq!(direct.err().as_deref(), Some(mismatch));
+    }
+    let native = native_account_credentials(account.clone(), false).await;
+    assert_eq!(native.err().unwrap().code, "credentials_unavailable");
+    let collection = host.collection_override.as_ref().unwrap();
+    let auths = sidecar_auths_dir(dir.path());
+    let path = auths.join(sidecar_auth_file_name(&account.id));
+    std::fs::create_dir_all(&auths).unwrap();
+    std::fs::write(&path, "existing").unwrap();
+    let result = sync_provider_gateway_runtime_auth_file(&account, collection, dir.path());
+    assert_eq!(result, Err(mismatch.into()));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing");
+
+    account.account_id = Some("fixture-workspace".into());
+    codex_account::save_account(&account).unwrap();
+    prepare_direct_codex_account(&account.id).await.unwrap();
+    native_account_credentials(account.clone(), false).await.unwrap();
+    assert!(sync_provider_gateway_runtime_auth_file(&account, collection, dir.path()).unwrap());
+
+    // A bad member must not stop another account or leave stale credentials behind.
+    account.requires_reauth = false;
+    let mut valid = account.clone();
+    valid.id = "pool-b".into();
+    account.account_id = Some("another-workspace".into());
+    let accounts = HashMap::from([(account.id.clone(), account), (valid.id.clone(), valid)]);
+    prepare_sidecar_launch_config_in_dir_sync(
+        collection, dir.path().to_owned(), HashMap::new(), None, accounts, false, None,
+    ).unwrap();
+    assert!(!path.exists());
+    assert!(!sidecar_auth_backup_path(&path).unwrap().exists());
+    assert!(auths.join(sidecar_auth_file_name("pool-b")).is_file());
 }
 
 #[tokio::test]
@@ -1469,6 +1516,7 @@ async fn api_oauth_pool_unsent_portable_request_reselects_only_an_eligible_backu
             first.tokens.access_token = "e30.eyJleHAiOjF9.fixture".into();
         } else {
             first.account_id = Some("invalid\nidentity".into());
+            first.tokens.access_token = fixture_token("invalid\nidentity");
         }
         let collection = bridge.collection_override.as_mut().unwrap();
         collection.custom_routing_rules = serde_json::from_value(json!([{
@@ -1875,7 +1923,9 @@ async fn service_availability_initial_images_only_reselect_authorized_portable_s
         let mut backup = host.account_overrides["pool-a"].clone();
         backup.id = "pool-b".into();
         host.account_overrides.insert(backup.id.clone(), backup);
-        host.account_overrides.get_mut("pool-a").unwrap().account_id = Some("bad\nheader".into());
+        let first = host.account_overrides.get_mut("pool-a").unwrap();
+        first.account_id = Some("bad\nheader".into());
+        first.tokens.access_token = fixture_token("bad\nheader");
         let collection = host.collection_override.as_mut().unwrap();
         collection.image_generation_mode = CodexLocalAccessImageGenerationMode::Enabled;
         collection.image_generation_model = "gpt-image-2".into();

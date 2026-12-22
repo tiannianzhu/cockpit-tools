@@ -567,6 +567,7 @@ async fn native_account_credentials(
                     .filter(|url| !url.trim().is_empty())
                     .unwrap_or_else(|| "https://api.openai.com/v1".into())
             } else {
+                codex_account::validate_account_oauth_workspace(&account)?;
                 native_insert_bearer(&mut headers, &account.tokens.access_token)?;
                 "https://chatgpt.com/backend-api/codex".to_string()
             };

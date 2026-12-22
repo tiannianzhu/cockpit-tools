@@ -165,6 +165,7 @@ pub(crate) fn oauth_auth_value(account: &CodexAccount) -> Result<serde_json::Val
                 extract_chatgpt_account_id_from_access_token(&account.tokens.access_token)
             }),
         }),
+        declared_account_id: None,
         agent_identity: None,
         personal_access_token: None,
         last_refresh,

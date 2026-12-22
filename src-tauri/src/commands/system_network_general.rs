@@ -889,11 +889,6 @@ pub fn codex_ssh_test_connection(id: String) -> Result<String, String> {
     modules::codex_ssh::test_connection(&id)
 }
 
-#[tauri::command]
-pub fn codex_ssh_sync_current(id: String) -> Result<String, String> {
-    modules::codex_ssh::sync_current_account(&id)
-}
-
 /// Managed provider id for local API LB (#980 vertical slice).
 #[tauri::command]
 pub fn codex_managed_lb_provider_id() -> String {

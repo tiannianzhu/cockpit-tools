@@ -604,6 +604,13 @@ fn restore_owned(dir: &Path, root: &Path, current: impl Fn() -> bool) -> Result<
 mod tests {
     use super::*;
 
+    fn team_a_token(generation: u64) -> String {
+        use base64::Engine as _;
+        let claims = json!({"https://api.openai.com/auth": {"chatgpt_account_id": "team-a"}});
+        let body = general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        format!("fixture.{body}.generation-{generation}")
+    }
+
     fn service(port: u16, key: &str) -> CodexAccount {
         build_runtime_account(
             format!("http://127.0.0.1:{port}/v1"),
@@ -768,7 +775,7 @@ mod tests {
             "a@example.invalid".into(),
             crate::models::codex::CodexTokens {
                 id_token: "fixture".into(),
-                access_token: "old".into(),
+                access_token: team_a_token(1),
                 refresh_token: None,
             },
         );
@@ -791,6 +798,8 @@ mod tests {
             "id_token":format!("fixture.{body}.fixture"),"access_token":"new",
             "refresh_token":"new-refresh","account_id":"team-a"
         }});
+        assert!(!matches_oauth(rotated.clone(), &owner));
+        rotated["tokens"]["access_token"] = json!(team_a_token(2));
         fs::write(dir.join(NAMES[0]), rotated.to_string()).unwrap();
         assert!(default_attached(&dir, &account, Some(&owner)));
         assert!(matches_oauth(rotated.clone(), &owner));
@@ -868,7 +877,7 @@ mod tests {
             email.into(),
             crate::models::codex::CodexTokens {
                 id_token: format!("fixture.{body}.fixture"),
-                access_token: "old".into(),
+                access_token: team_a_token(1),
                 refresh_token: Some("original".into()),
             },
         );
@@ -885,7 +894,7 @@ mod tests {
             marker["written_at"] = json!(generation + 10);
             let mut auth: Value =
                 serde_json::from_str(&fs::read_to_string(dir.join(NAMES[0])).unwrap()).unwrap();
-            auth["tokens"]["access_token"] = json!(format!("new-{generation}"));
+            auth["tokens"]["access_token"] = json!(team_a_token(generation));
             auth["tokens"]["refresh_token"] = json!(format!("refreshed-{generation}"));
             fs::write(dir.join(NAMES[0]), auth.to_string()).unwrap();
             fs::write(dir.join(NAMES[2]), marker.to_string()).unwrap();
