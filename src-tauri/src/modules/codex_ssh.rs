@@ -1,7 +1,6 @@
-//! Codex SSH account projection sync (vertical slice of #1404).
+//! Legacy SSH server registry. Credential projection goes through ssh_server.
 
 use crate::modules::atomic_write;
-use crate::modules::codex_account;
 use serde::{Deserialize, Serialize};
 use std::fs;
 #[cfg(target_os = "windows")]
@@ -232,108 +231,4 @@ pub fn test_connection(id: &str) -> Result<String, String> {
         return Err(format!("意外输出: {out}"));
     }
     Ok("连接成功".to_string())
-}
-
-/// Copy local ~/.codex/auth.json for the active account projection to the remote host.
-pub fn sync_current_account(id: &str) -> Result<String, String> {
-    let store = load_store()?;
-    let server = store
-        .servers
-        .iter()
-        .find(|s| s.id == id)
-        .ok_or_else(|| format!("未找到 SSH 服务器: {id}"))?
-        .clone();
-
-    let account = codex_account::get_current_account()
-        .ok_or_else(|| "当前没有激活的 Codex 账号".to_string())?;
-
-    let home = dirs::home_dir().ok_or("无法获取 Home")?;
-    let local_auth = home.join(".codex").join("auth.json");
-    if !local_auth.exists() {
-        return Err(format!("本地 {} 不存在，请先切号", local_auth.display()));
-    }
-
-    let remote_dir = sanitize_remote_codex_dir(&server.remote_codex_dir)?;
-    let remote_dir_quoted = shell_single_quote(&remote_dir);
-
-    let mut mkdir_args = ssh_base_args(&server);
-    mkdir_args.push(format!("mkdir -p {remote_dir_quoted}"));
-    let _ = run_hidden("ssh", &mkdir_args)?;
-
-    let remote_root = format!(
-        "{}@{}:{}",
-        server.user.trim(),
-        server.host.trim(),
-        remote_dir.trim_end_matches('/')
-    );
-
-    let scp_file = |local: &std::path::Path, remote_name: &str| -> Result<(), String> {
-        if !local.exists() {
-            return Ok(());
-        }
-        let remote_target = format!("{remote_root}/{remote_name}");
-        let scp_args = vec![
-            "-P".to_string(),
-            server.port.to_string(),
-            "-o".to_string(),
-            "BatchMode=yes".to_string(),
-            "-o".to_string(),
-            "ConnectTimeout=8".to_string(),
-            local.display().to_string(),
-            remote_target,
-        ];
-        run_hidden("scp", &scp_args)?;
-        Ok(())
-    };
-
-    scp_file(&local_auth, "auth.json")?;
-    // #1404: also project config.toml when present (best-effort).
-    let local_config = home.join(".codex").join("config.toml");
-    let mut synced = vec!["auth.json".to_string()];
-    if local_config.exists() {
-        scp_file(&local_config, "config.toml")?;
-        synced.push("config.toml".to_string());
-    }
-
-    // Best-effort remote size check for auth.json (not full SHA when scp is used).
-    let remote_auth = format!("{}/auth.json", remote_dir.trim_end_matches('/'));
-    let remote_auth_quoted = shell_single_quote(&remote_auth);
-    let mut stat_args = ssh_base_args(&server);
-    stat_args.push(format!("wc -c < {remote_auth_quoted}"));
-    match run_hidden("ssh", &stat_args) {
-        Ok(remote_len) => {
-            let local_len = fs::metadata(&local_auth).map(|m| m.len()).unwrap_or(0);
-            let remote_len = remote_len.trim().parse::<u64>().unwrap_or(0);
-            if remote_len > 0 && local_len > 0 && remote_len != local_len {
-                return Err(format!(
-                    "远端 auth.json 大小校验失败: local={local_len}, remote={remote_len}"
-                ));
-            }
-        }
-        Err(e) => {
-            // Non-fatal: some hosts restrict wc; sync already completed.
-            let _ = e;
-        }
-    }
-
-    // Best-effort remote Codex app-server reload (#1404) so Desktop picks up new auth.
-    let reload_cmd = format!(
-        "command -v pkill >/dev/null 2>&1 && pkill -f 'codex.*app-server' || true; command -v codex >/dev/null 2>&1 && (codex app-server --help >/dev/null 2>&1 || true)"
-    );
-    let mut reload_args = ssh_base_args(&server);
-    reload_args.push(reload_cmd);
-    let reload_note = match run_hidden("ssh", &reload_args) {
-        Ok(_) => "；已尝试重载远端 app-server".to_string(),
-        Err(e) => format!("；远端重载跳过: {e}"),
-    };
-
-    Ok(format!(
-        "已同步账号 {} 的 {} 到 {}@{}:{}{}",
-        account.email,
-        synced.join("+"),
-        server.user,
-        server.host,
-        remote_dir,
-        reload_note
-    ))
 }

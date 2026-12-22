@@ -19,16 +19,23 @@ fn api_key_relay_account() -> CodexAccount {
 }
 
 fn chatgpt_account() -> CodexAccount {
+    let workspace = "ssh-test-workspace";
+    let claims = serde_json::json!({
+        "email": "chatgpt@example.com",
+        "https://api.openai.com/auth": { "account_id": workspace },
+    });
+    let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
     let mut account = CodexAccount::new(
         "acct-chatgpt".to_string(),
         "chatgpt@example.com".to_string(),
         CodexTokens {
-            id_token: String::new(),
-            access_token: "access-token".to_string(),
+            id_token: format!("e30.{payload}.id-fixture"),
+            access_token: format!("e30.{payload}.access-fixture"),
             refresh_token: Some("refresh-token".to_string()),
         },
     );
     account.auth_mode = CodexAuthMode::OAuth;
+    account.account_id = Some(workspace.into());
     account
 }
 
@@ -147,6 +154,23 @@ fn builtin_openai_relay_skips_default_openai_base_url() {
 }
 
 #[test]
+fn builtin_openai_relay_rejects_profiles_that_cannot_use_the_uploaded_auth_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = get_config_toml_path(dir.path());
+    let account = api_key_relay_account();
+    for config in [
+        "forced_chatgpt_workspace_id = \"other-workspace\"\n",
+        "cli_auth_credentials_store = \"keyring\"\n",
+        "cli_auth_credentials_store = \"auto\"\n",
+    ] {
+        assert!(
+            prepare_remote_projection_config(&config_path, &account, Some(config), true).is_err()
+        );
+        assert!(!config_path.exists());
+    }
+}
+
+#[test]
 fn builtin_openai_relay_projection_bundle_writes_relay_config() {
     let account = api_key_relay_account();
     let bundle = build_projection_bundle_for_remote(
@@ -162,13 +186,20 @@ fn builtin_openai_relay_projection_bundle_writes_relay_config() {
         .iter()
         .find(|file| file.relative_path == CODEX_CONFIG_FILE_NAME)
         .expect("bundle must contain config.toml");
-    assert!(config_file
-        .content
-        .contains("openai_base_url = \"https://relay.example.com/v1\""));
+    let config = crate::modules::codex_config_format::read_codex_config_doc_from_str(
+        &config_file.content,
+    )
+    .unwrap();
+    assert_eq!(
+        config
+            .get(CODEX_CONFIG_OPENAI_BASE_URL_KEY)
+            .and_then(|value| value.as_str()),
+        Some("https://relay.example.com/v1"),
+    );
+    assert!(config.get(CODEX_CONFIG_MODEL_PROVIDER_KEY).is_none());
     assert!(config_file
         .content
         .contains("cli_auth_credentials_store = \"file\""));
-    assert!(!config_file.content.contains("model_provider"));
     assert!(
         !config_file.content.contains("codex_local_access"),
         "must not leave unused codex_local_access provider table: {}",
@@ -233,7 +264,8 @@ fn remote_projection_forces_file_credentials_store_even_when_remote_uses_auto_or
             .iter()
             .find(|file| file.relative_path == "auth.json")
             .expect("bundle must contain auth.json");
-        assert!(auth_file.content.contains("access-token"));
+        let auth: serde_json::Value = serde_json::from_str(&auth_file.content).unwrap();
+        assert_eq!(auth["tokens"]["access_token"], account.tokens.access_token);
     }
 }
 

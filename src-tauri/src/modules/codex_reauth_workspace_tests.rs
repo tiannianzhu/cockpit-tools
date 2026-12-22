@@ -124,6 +124,65 @@ fn same_email_reauthorization_never_replaces_a_sibling_workspace() {
 }
 
 #[test]
+fn reauth_checks_the_duplicate_after_restoring_the_organization() {
+    let Some(_) = crate::modules::account_storage_tests::isolated_data(concat!(
+        module_path!(), "::reauth_checks_the_duplicate_after_restoring_the_organization"
+    )) else { return };
+    let mut other = upsert_account(fixture("A", "other", "org", "other-token")).unwrap();
+    let mut index = load_account_index();
+    // A previously authorized card can retain an ID unrelated to its current workspace.
+    let mut target = CodexAccount::new(
+        "legacy".into(), other.email.clone(), fixture("A", "u", "org", "old"),
+    );
+    target.account_id = Some("A".into());
+    target.organization_id = Some("org".into());
+    save_account(&target).unwrap();
+    index.accounts.push(account_summary_from_account(&target));
+    index.current_account_id = Some(other.id.clone());
+    save_account_index(&index).unwrap();
+    let snapshot = || {
+        (
+            serde_json::to_vec(&read_saved_account_index().unwrap().unwrap()).unwrap(),
+            [&target, &other].map(|a| {
+                fs::read(get_accounts_dir().join(format!("{}.json", a.id))).unwrap()
+            }),
+        )
+    };
+    let before = snapshot();
+    let result = upsert_account_for_reauth(fixture("A", "u", "", "new"), &target.id);
+    assert_eq!(result.err().as_deref(), Some(reauth_identity::MISMATCH));
+    assert!(snapshot() == before, "rejected reauthorization changed accounts or index");
+
+    // A genuine duplicate should still merge into the original card.
+    other.tokens = fixture("A", "u", "org", "matching");
+    other.user_id = Some("u".into());
+    save_account(&other).unwrap();
+    let saved = upsert_account_for_reauth(fixture("A", "u", "", "new"), &target.id).unwrap();
+    assert_eq!(saved.id, target.id);
+    let index = load_account_index();
+    assert_eq!(index.accounts.len(), 1);
+    assert_eq!(index.current_account_id.as_deref(), Some(target.id.as_str()));
+    assert!(load_account(&other.id).is_none());
+}
+
+#[test]
+fn reauth_ignores_an_unrelated_record_without_an_organization() {
+    let Some(_) = crate::modules::account_storage_tests::isolated_data(concat!(
+        module_path!(), "::reauth_ignores_an_unrelated_record_without_an_organization"
+    )) else { return };
+    let target = upsert_account(fixture("A", "u", "org", "old")).unwrap();
+    let other = upsert_account(fixture("A", "other", "", "other-token")).unwrap();
+    assert_ne!(target.id, other.id);
+    let saved = upsert_account_for_reauth(fixture("A", "u", "", "new"), &target.id).unwrap();
+    assert_eq!(saved.id, target.id);
+    assert_eq!(saved.organization_id.as_deref(), Some("org"));
+    assert_eq!(saved.tokens.refresh_token.as_deref(), Some("new"));
+    assert_eq!(load_account_index().accounts.len(), 2);
+    let untouched = load_account(&other.id).unwrap();
+    assert_eq!(untouched.tokens.refresh_token.as_deref(), Some("other-token"));
+}
+
+#[test]
 fn incomplete_workspace_metadata_allows_an_in_place_refresh_but_cannot_prove_a_duplicate() {
     let mut old = CodexAccount::new(
         "old".into(),

@@ -1168,7 +1168,7 @@ fn detect_codex_binding(
             && item.email.eq_ignore_ascii_case(&identity.email)
             && match (&item.workspace_id, &identity.account_id) {
                 (Some(expected), Some(observed)) => expected == observed,
-                (None, None) => true,
+                (None, None) => identity.id_token_account_id.is_none(),
                 _ => false,
             }
     };
@@ -1177,6 +1177,51 @@ fn detect_codex_binding(
         .cloned()
         .or_else(|| candidates.matching_email(&identity.email, matches));
     (account, Some(identity.email))
+}
+
+#[cfg(test)]
+mod codex_binding_workspace_tests {
+    use super::*;
+    use codex_account::workspace_fixtures::{token, EMAIL};
+
+    #[test]
+    fn id_token_workspace_prevents_falling_back_to_a_workspace_less_account() {
+        let profile = tempfile::tempdir().unwrap();
+        let candidate: T3CodeBindableAccountView = serde_json::from_value(json!({
+            "id": "legacy-business",
+            "driver": DRIVER_CODEX,
+            "email": EMAIL,
+            "planBadge": "Business",
+            "authMode": "oauth",
+            "isApiService": false,
+            "windows": [],
+        }))
+        .unwrap();
+        let write_auth = |id_workspace| {
+            fs::write(
+                profile.path().join("auth.json"),
+                json!({"auth_mode": "chatgpt", "tokens": {
+                    "access_token": token(None, None, 4_000_000_000),
+                    "id_token": token(id_workspace, None, 4_000_000_000),
+                    "refresh_token": "fixture-refresh",
+                }})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_auth(Some("pro-workspace"));
+        let (bound, email_hint) = detect_codex_binding(
+            profile.path(),
+            Some(&candidate),
+            &mut Candidates::All(std::slice::from_ref(&candidate)),
+        );
+        assert!(bound.is_none());
+        assert_eq!(email_hint.as_deref(), Some(EMAIL));
+
+        write_auth(None);
+        let (bound, _) = detect_codex_binding(profile.path(), Some(&candidate), &mut Candidates::All(&[]));
+        assert_eq!(bound.unwrap().id, candidate.id);
+    }
 }
 
 fn detect_claude_binding(

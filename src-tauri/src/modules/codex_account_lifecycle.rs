@@ -472,15 +472,7 @@ fn resolve_reauth_target_account_id(
     if !is_oauth_identity_candidate(&target) {
         return Ok(None);
     }
-    let merging = generated_id != target_id && generated_id != target.id
-        && index_accounts.iter().any(|row| row.id == generated_id);
-    reauth_identity::verify(&target, user_id, account_id, organization_id, merging)?;
-    if merging {
-        let duplicate = load_account_checked(generated_id)?
-            .filter(is_oauth_identity_candidate)
-            .ok_or(reauth_identity::MISMATCH)?;
-        reauth_identity::verify(&duplicate, user_id, account_id, organization_id, true)?;
-    }
+    reauth_identity::verify(&target, user_id, account_id, organization_id, false)?;
     let id = if target.id.trim().is_empty() {
         target_id
     } else {
@@ -519,12 +511,12 @@ fn upsert_account_with_hints_and_reauth_target(
     let subscription_active_until = normalize_optional_value(
         subscription_active_until_hint.or(token_subscription_active_until),
     );
-    let account_id = normalize_optional_value(
+    let mut account_id = normalize_optional_value(
         extract_chatgpt_account_id_from_access_token(&tokens.access_token)
             .or(id_token_account_id)
             .or(account_id_hint),
     );
-    let organization_id = normalize_optional_value(
+    let mut organization_id = normalize_optional_value(
         extract_chatgpt_organization_id_from_access_token(&tokens.access_token)
             .or(id_token_org_id)
             .or(organization_id_hint),
@@ -560,9 +552,38 @@ fn upsert_account_with_hints_and_reauth_target(
                 organization_id.as_deref(),
             )
         })
-        .unwrap_or_else(|| generated_id.clone());
+        .unwrap_or(generated_id);
 
+    let mut verified_duplicate_id = None;
     let mut account = if let Some(mut acc) = load_account(&existing_id) {
+        // Email alone cannot authorize replacing a different workspace.
+        // Pending and legacy unbound accounts can still establish their first binding.
+        if has_reauth_target
+            && (acc.email.trim().is_empty() || acc.email.eq_ignore_ascii_case(&email))
+        {
+            let target = oauth_target_workspace(&acc)?;
+            let (bearer, id) = oauth_token_workspaces(&tokens.access_token, &tokens.id_token)?;
+            if target.account_id.is_some() || target.organization_id.is_some() {
+                verify_oauth_workspace(&target, &bearer, &id)?;
+                account_id = bearer.account_id;
+                organization_id = bearer.organization_id.or(target.organization_id);
+            }
+        }
+        // 回填组织后衍生 ID 可能改变，只清理按最终身份核验过的记录。
+        if has_reauth_target {
+            let workspace = account_id.as_deref();
+            let org = organization_id.as_deref();
+            let duplicate_id = build_account_storage_id(&email, workspace, org);
+            if duplicate_id != acc.id && index.accounts.iter().any(|row| row.id == duplicate_id) {
+                let duplicate = load_account_checked(&duplicate_id)?
+                    .filter(is_oauth_identity_candidate)
+                    .ok_or(reauth_identity::MISMATCH)?;
+                for record in [&acc, &duplicate] {
+                    reauth_identity::verify(record, user_id.as_deref(), workspace, org, true)?;
+                }
+                verified_duplicate_id = Some(duplicate_id);
+            }
+        }
         // 更新现有账号
         tokens = retain_existing_refresh_token_if_missing(tokens, Some(&acc));
         acc.tokens = tokens;
@@ -649,24 +670,21 @@ fn upsert_account_with_hints_and_reauth_target(
     // Save the replacement before removing an existing duplicate.
     save_account_from_user_action_unlocked(&mut account)?;
 
-    if has_reauth_target && generated_id != account.id {
-        let removed_duplicate = index.accounts.iter().any(|item| item.id == generated_id);
-        if removed_duplicate {
-            index.accounts.retain(|item| item.id != generated_id);
-            if index.current_account_id.as_deref() == Some(generated_id.as_str()) {
-                index.current_account_id = Some(account.id.clone());
-            }
-            if let Err(err) = delete_account_file_unlocked(&generated_id) {
-                logger::log_warn(&format!(
-                    "清理 Codex 重新授权重复账号详情失败: duplicate_id={}, target_id={}, error={}",
-                    generated_id, account.id, err
-                ));
-            } else {
-                logger::log_info(&format!(
-                    "已清理 Codex 重新授权重复账号: duplicate_id={}, target_id={}",
-                    generated_id, account.id
-                ));
-            }
+    if let Some(duplicate_id) = verified_duplicate_id {
+        index.accounts.retain(|item| item.id != duplicate_id);
+        if index.current_account_id.as_deref() == Some(duplicate_id.as_str()) {
+            index.current_account_id = Some(account.id.clone());
+        }
+        if let Err(err) = delete_account_file_unlocked(&duplicate_id) {
+            logger::log_warn(&format!(
+                "清理 Codex 重新授权重复账号详情失败: duplicate_id={}, target_id={}, error={}",
+                duplicate_id, account.id, err
+            ));
+        } else {
+            logger::log_info(&format!(
+                "已清理 Codex 重新授权重复账号: duplicate_id={}, target_id={}",
+                duplicate_id, account.id
+            ));
         }
     }
 

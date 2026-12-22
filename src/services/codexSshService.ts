@@ -35,7 +35,3 @@ export async function selectCodexSshServer(id: string): Promise<void> {
 export async function testCodexSshConnection(id: string): Promise<string> {
   return await invoke('codex_ssh_test_connection', { id });
 }
-
-export async function syncCodexSshCurrent(id: string): Promise<string> {
-  return await invoke('codex_ssh_sync_current', { id });
-}

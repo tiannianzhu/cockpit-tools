@@ -1333,34 +1333,33 @@ fn cleanup_profile_takeover_with_confirmed_no_backup(
 fn restore_takeover_profiles_after_disable(
     collection: &CodexLocalAccessCollection,
 ) -> Result<(), String> {
-    restore_takeover_profiles_after_disable_checked(collection, || Ok(()))
-}
-
-fn restore_takeover_profiles_after_disable_checked(
-    collection: &CodexLocalAccessCollection,
-    check: impl Fn() -> Result<(), String>,
-) -> Result<(), String> {
-    restore_takeover_profiles_after_disable_with_projects(collection, check, false).map(|_| ())
+    restore_takeover_profiles_after_disable_with_projects(collection, || Ok(()), false, None)
+        .map(|_| ())
 }
 
 fn restore_takeover_profiles_after_disable_with_projects(
     collection: &CodexLocalAccessCollection,
     check: impl Fn() -> Result<(), String>,
     prepare_projects: bool,
+    only_profile: Option<&Path>,
 ) -> Result<bool, String> {
     check()?;
     let mut backups = load_takeover_backups()?;
     let default_profile = codex_account::get_codex_home();
     let default_key = normalize_profile_dir_key(&default_profile);
     let protect_default_profile = account::is_dev_profile();
-    if !protect_default_profile && !collection.enabled {
+    if only_profile.is_none() && !protect_default_profile && !collection.enabled {
         wsl::restore();
     }
+    let only_profile_key = only_profile.map(normalize_profile_dir_key);
     let mut target_profiles = collect_local_access_profile_takeover_dirs()
         .into_iter()
         .map(|profile_dir| (normalize_profile_dir_key(&profile_dir), profile_dir))
+        .filter(|(key, _)| only_profile_key.as_ref().is_none_or(|target| target == key))
         .collect::<HashMap<_, _>>();
-    if !protect_default_profile {
+    if !protect_default_profile
+        && only_profile_key.as_ref().is_none_or(|target| target == &default_key)
+    {
         let default_is_exact_takeover =
             read_optional_profile_file(&profile_config_path(&default_profile))?
                 .as_deref()
@@ -1381,6 +1380,7 @@ fn restore_takeover_profiles_after_disable_with_projects(
     let mut project_state_deferred = false;
     let mut profiles_with_backups = HashSet::new();
     let mut remaining_backups = Vec::new();
+    let mut workspace_conflicts = Vec::new();
     for backup in std::mem::take(&mut backups.profiles) {
         check()?;
         profiles_with_backups.insert(backup.profile_dir.clone());
@@ -1402,7 +1402,16 @@ fn restore_takeover_profiles_after_disable_with_projects(
         } else {
             None
         };
-        if restore_profile_takeover_backup(&backup, &collection.api_key, true)? {
+        let restored = match restore_profile_takeover_backup(&backup, &collection.api_key, true) {
+            Ok(restored) => restored,
+            Err(error) if error == codex_account::OAUTH_WORKSPACE_MISMATCH => {
+                workspace_conflicts.push(backup.profile_dir.clone());
+                remaining_backups.push(backup);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if restored {
             if prepare_projects {
                 let instance_id = if is_default {
                     crate::modules::codex_instance::CODEX_DEFAULT_INSTANCE_ID
@@ -1451,9 +1460,15 @@ fn restore_takeover_profiles_after_disable_with_projects(
         ));
     }
 
+    if !workspace_conflicts.is_empty() {
+        return Err(format!(
+            "{}。已保留以下实例的认证文件、配置和备份（{}）",
+            codex_account::OAUTH_WORKSPACE_MISMATCH,
+            workspace_conflicts.join(", "),
+        ));
+    }
     Ok(project_state_deferred)
 }
-
 
 #[cfg(test)]
 mod api_service_detach_catalog_tests {
@@ -1507,5 +1522,147 @@ model_catalog_url = "https://relay.example.test/codex-models"
             doc["model_providers"]["codex_local_access"]["model_catalog_url"].as_str(),
             Some("https://relay.example.test/codex-models")
         );
+    }
+}
+
+#[cfg(test)]
+mod takeover_restore_tests {
+    use super::*;
+    use codex_account::workspace_fixtures::{token, BUSINESS, PRO};
+
+    #[tokio::test]
+    async fn restore_reports_conflict_and_recovers_other_profiles() {
+        let Some(root) = codex_account::isolated_account_store() else { return };
+
+        let collection: CodexLocalAccessCollection = serde_json::from_value(json!({
+            "enabled": false,
+            "port": 53823,
+            "apiKey": "takeover-fixture",
+            "accountIds": [],
+            "createdAt": 1,
+            "updatedAt": 1,
+        }))
+        .unwrap();
+        let provider = CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_ID;
+        let managed_config = format!(
+            "model_provider = \"{provider}\"\n[model_providers.{provider}]\n\
+             experimental_bearer_token = \"takeover-fixture\"\n"
+        );
+        let managed_auth = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"takeover-fixture"}"#;
+        let backup_config = "model_provider = \"fixture-provider\"\n";
+        let safe_auth = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"restored-fixture"}"#;
+        let pro = token(Some(PRO), None, 4_000_000_000);
+        let conflicting_auth = json!({
+            "account_id": BUSINESS, "personal_access_token": pro,
+        }).to_string();
+        let partial_auth = json!({
+            "account_id": BUSINESS, "tokens": {"access_token": pro},
+        }).to_string();
+
+        let conflicting = root.join("conflicting");
+        let other_conflicting = root.join("other-conflicting");
+        let clean = root.join("clean");
+        let mut store = crate::models::InstanceStore::new();
+        let mut backups = CodexLocalAccessTakeoverBackups {
+            version: CODEX_LOCAL_ACCESS_TAKEOVER_BACKUP_VERSION,
+            ..Default::default()
+        };
+        for (name, profile, auth_json) in [
+            ("conflicting", &conflicting, conflicting_auth.as_str()),
+            ("clean", &clean, safe_auth),
+            ("other-conflicting", &other_conflicting, partial_auth.as_str()),
+        ] {
+            std::fs::create_dir(profile).unwrap();
+            std::fs::write(profile_auth_path(profile), managed_auth).unwrap();
+            std::fs::write(profile_config_path(profile), &managed_config).unwrap();
+            remember_takeover_ownership(profile).unwrap();
+            let profile_dir = normalize_profile_dir_key(profile);
+            store.instances.push(crate::models::InstanceProfile {
+                id: name.into(),
+                name: name.into(),
+                user_data_dir: profile_dir.clone(),
+                working_dir: None,
+                extra_args: String::new(),
+                bind_account_id: Some(
+                    crate::modules::codex_instance::CODEX_API_SERVICE_BIND_ACCOUNT_ID.into(),
+                ),
+                model_routing: None,
+                launch_mode: Default::default(),
+                app_speed: Default::default(),
+                created_at: 1,
+                last_launched_at: None,
+                last_pid: None,
+            });
+            backups.profiles.push(CodexLocalAccessProfileTakeoverBackup {
+                profile_dir,
+                auth_json: Some(auth_json.into()),
+                config_toml: Some(backup_config.into()),
+                created_at: 1,
+                updated_at: 1,
+            });
+        }
+        crate::modules::instance_store::save_instance_store(
+            &root.join("codex_instances.json"),
+            "codex_instances.json",
+            &store,
+        )
+        .unwrap();
+        save_takeover_backups(&backups).unwrap();
+
+        let ownership_path = conflicting.join(TAKEOVER_OWNERSHIP_FILE);
+        let original_ownership = std::fs::read(&ownership_path).unwrap();
+        let error = restore_takeover_profiles_after_disable(&collection).unwrap_err();
+        assert_eq!(
+            std::fs::read_to_string(profile_auth_path(&clean)).unwrap(),
+            safe_auth,
+        );
+        let clean_config = std::fs::read_to_string(profile_config_path(&clean)).unwrap();
+        assert!(clean_config.contains("model_provider = \"fixture-provider\""));
+        assert!(!clean_config.contains("experimental_bearer_token"));
+        assert!(!clean.join(TAKEOVER_OWNERSHIP_FILE).exists());
+
+        let conflict_key = normalize_profile_dir_key(&conflicting);
+        let other_conflict_key = normalize_profile_dir_key(&other_conflicting);
+        assert!(error.contains("CODEX_OAUTH_WORKSPACE_MISMATCH"), "{error}");
+        assert!(error.contains(&conflict_key), "{error}");
+        assert!(error.contains(&other_conflict_key), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(profile_auth_path(&conflicting)).unwrap(),
+            managed_auth,
+        );
+        assert_eq!(
+            std::fs::read_to_string(profile_config_path(&conflicting)).unwrap(),
+            managed_config,
+        );
+        assert_eq!(std::fs::read(ownership_path).unwrap(), original_ownership);
+        let remaining = load_takeover_backups().unwrap().profiles;
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].profile_dir, conflict_key);
+        assert_eq!(
+            remaining[0].auth_json.as_deref(),
+            Some(conflicting_auth.as_str()),
+        );
+        assert_eq!(remaining[0].config_toml.as_deref(), Some(backup_config));
+        assert_eq!(remaining[1].profile_dir, other_conflict_key);
+        assert_eq!(remaining[1].auth_json.as_deref(), Some(partial_auth.as_str()));
+        assert_eq!(std::fs::read_to_string(profile_auth_path(&other_conflicting)).unwrap(), managed_auth);
+
+        {
+            let mut runtime = gateway_runtime().lock().await;
+            sync_runtime_collection(&mut runtime, collection);
+        }
+        assert_eq!(
+            prepare_local_access_for_bound_profile_dir(&clean).await,
+            Ok(false),
+        );
+        let launch_error = prepare_local_access_for_bound_profile_dir(&conflicting)
+            .await
+            .unwrap_err();
+        assert!(
+            launch_error.contains("CODEX_OAUTH_WORKSPACE_MISMATCH"),
+            "{launch_error}",
+        );
+        assert!(launch_error.contains(&conflict_key), "{launch_error}");
+        assert!(!launch_error.contains(&other_conflict_key), "{launch_error}");
     }
 }
