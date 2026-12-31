@@ -11,14 +11,18 @@ pub(super) struct ReconnectIdentity {
 }
 
 impl ReconnectIdentity {
+    #[cfg(test)]
+    pub(super) fn test_workspace() -> Self {
+        Self {
+            auth_kind: Some("chatgpt"),
+            email: None,
+            account_id: Some("business".into()),
+        }
+    }
+
     pub(super) fn verify_daemon(&self, value: &Value) -> Result<(), String> {
         let observed = &value["account"];
         let kind = observed["type"].as_str();
-        let workspace = observed["accountId"].as_str().or_else(|| {
-            value
-                .pointer("/workspaceRouting/chatgptAccountId")?
-                .as_str()
-        });
         let matches = match self.auth_kind {
             Some("apiKey") => {
                 kind == Some("apiKey")
@@ -27,17 +31,18 @@ impl ReconnectIdentity {
             }
             Some("chatgpt") => {
                 let email = self.email.as_deref().zip(observed["email"].as_str());
-                let ids = self.account_id.as_deref().zip(workspace);
+                // Personal and Business workspaces may share one email. Both
+                // representations of the active workspace must agree when present.
+                let account = observed["accountId"].as_str();
+                let routing = value["workspaceRouting"]["chatgptAccountId"].as_str();
+                let expected = self.workspace_id()?;
                 kind == Some("chatgpt")
-                    && (email.is_some() || ids.is_some())
+                    && routing.or(account) == Some(expected)
+                    && account.is_none_or(|id| id == expected)
                     && (self.email.is_none()
                         || email.is_some_and(|(expected, actual)| {
                             !expected.trim().is_empty()
                                 && expected.trim().eq_ignore_ascii_case(actual.trim())
-                        }))
-                    && (self.account_id.is_none()
-                        || ids.is_some_and(|(expected, actual)| {
-                            !expected.is_empty() && expected == actual
                         }))
             }
             _ => return Err("account_unavailable".into()),
@@ -47,6 +52,13 @@ impl ReconnectIdentity {
         } else {
             Err("account_mismatch".into())
         }
+    }
+
+    fn workspace_id(&self) -> Result<&str, String> {
+        self.account_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| "account_unavailable".into())
     }
 }
 
@@ -104,6 +116,7 @@ pub(super) fn projected_identity(
         // A bound OAuth login can differ from the account that owns routing.
         if account.bound_oauth_account_id.is_some() {
             if let Some(identity) = projected_chatgpt_identity(bundle)? {
+                identity.workspace_id()?;
                 return Ok(identity);
             }
         }
@@ -122,18 +135,15 @@ pub(super) fn projected_identity(
         .and_then(|p| p.email.clone())
         .or_else(|| Some(account.email.clone()))
         .filter(|s| !s.trim().is_empty());
-    let account_id = projected
-        .and_then(|p| p.account_id)
-        .or_else(|| account.account_id.clone())
-        .filter(|s| !s.trim().is_empty());
-    if email.is_none() && account_id.is_none() {
-        return Err("account_unavailable".into());
-    }
-    Ok(ReconnectIdentity {
+    let identity = ReconnectIdentity {
         auth_kind: Some("chatgpt"),
         email,
-        account_id,
-    })
+        account_id: projected
+            .and_then(|p| p.account_id)
+            .or_else(|| account.account_id.clone()),
+    };
+    identity.workspace_id()?;
+    Ok(identity)
 }
 
 #[cfg(test)]
@@ -143,6 +153,24 @@ mod tests {
     use crate::modules::codex_account::CodexProjectionFile;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use serde_json::json;
+
+    #[test]
+    fn same_email_cannot_confirm_missing_or_conflicting_workspaces() {
+        let mut expected = ReconnectIdentity {
+            auth_kind: Some("chatgpt"),
+            email: Some("user@example.invalid".into()),
+            account_id: None,
+        };
+        let mut reply = json!({
+            "account": {"type":"chatgpt","email":"user@example.invalid","accountId":"personal"},
+            "workspaceRouting": {"chatgptAccountId":"business"}
+        });
+        assert!(expected.verify_daemon(&reply).is_err());
+        expected.account_id = Some("personal".into());
+        assert!(expected.verify_daemon(&reply).is_err());
+        reply["workspaceRouting"]["chatgptAccountId"] = json!("personal");
+        assert!(expected.verify_daemon(&reply).is_ok());
+    }
 
     #[test]
     fn daemon_verification_requires_the_projected_identity_not_just_a_new_pid() {

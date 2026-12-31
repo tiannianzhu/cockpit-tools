@@ -12,8 +12,15 @@ export function sshRefreshMessageKey(status: Pick<SshCodexSyncStatus, 'verified'
     case 'ssh_daemon_busy_timeout': return 'daemonStillBusy';
     case 'ssh_daemon_idle_unconfirmed': return 'daemonIdleUnknown';
     case 'ssh_daemon_launch_unsupported': return 'daemonUnsupported';
+    case 'ssh_daemon_environment_unavailable': return 'daemonEnvironmentUnavailable';
+    case 'ssh_daemon_stop_failed': return 'daemonStopFailed';
     case 'ssh_daemon_stop_pending': return 'daemonStopPending';
     case 'ssh_daemon_start_failed': return 'daemonStartFailed';
+    case 'ssh_daemon_reconnect_failed': return 'daemonReconnectFailed';
+    case 'ssh_daemon_account_read_failed': return 'daemonAccountReadFailed';
+    case 'ssh_daemon_account_timeout': return 'daemonAccountTimeout';
+    case 'ssh_daemon_precheck_read_failed': return 'daemonPrecheckReadFailed';
+    case 'ssh_daemon_precheck_timeout': return 'daemonPrecheckTimeout';
     case 'ssh_daemon_unavailable':
     case 'ssh_daemon_probe_timeout': return 'daemonUnavailable';
     case 'ssh_daemon_changed':

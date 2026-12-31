@@ -1,4 +1,5 @@
 """Exercise the SSH helper's preconditions without starting Codex or SSH."""
+import errno
 import hashlib
 import importlib.util
 import os
@@ -195,9 +196,13 @@ class DaemonTest(unittest.TestCase):
         self.launch.return_value = ["app-server", "--listen", "unix://"]
         self.select.select.return_value = ([101], [], [])
         self.signals = Mock(SIGTERM=15)
+        self.read_proc = Mock(return_value=b"HTTPS_PROXY=http://test:p=a@proxy\0"
+                                b"https_proxy=http://proxy\0NO_PROXY=localhost\0"
+                                b"OPENAI_API_KEY=secret\0CODEX_HOME=/wrong\0LD_PRELOAD=unsafe\0")
         self.wait = Mock()
         self.spawn = Mock()
         for stub in (patch.object(Path, "resolve", return_value=self.home),
+                     patch.object(Path, "read_bytes", self.read_proc),
                      patch.object(helper.subprocess, "Popen", self.spawn),
                      patch.multiple(helper, signal=self.signals, wait_listener=self.wait)):
             stub.start()
@@ -215,6 +220,7 @@ class DaemonTest(unittest.TestCase):
 
     def test_direct_listener_preserves_flags_and_redirects_after_grace_period(self):
         argv = self.stub_detached_listener()
+        self.os.environ = {"CODEX_HOME": "/selected", "HTTPS_PROXY": "old", "PATH": "/bin"}
         self.wait.side_effect = [None, 66]
         self.assertEqual(helper.restart_listener(*argv), 66)
         self.assertEqual(self.wait.call_args_list,
@@ -222,7 +228,83 @@ class DaemonTest(unittest.TestCase):
         output = self.os.fdopen.return_value.__enter__.return_value
         self.spawn.assert_called_once_with(["codex", *argv[3]], cwd=self.home,
                                            stdin=helper.subprocess.DEVNULL, stdout=output,
-                                           stderr=output, start_new_session=True)
+                                           stderr=output, start_new_session=True,
+                                           env={"CODEX_HOME": "/selected", "PATH": "/bin",
+                                                "HTTPS_PROXY": "http://test:p=a@proxy",
+                                                "https_proxy": "http://proxy", "NO_PROXY": "localhost"})
+        self.assertEqual(self.os.environ["HTTPS_PROXY"], "old")
+
+    def test_restart_does_not_mix_ssh_and_listener_proxy_settings(self):
+        argv = self.stub_detached_listener()
+        self.os.environ = {"PATH": "/bin", "NO_PROXY": "*", "https_proxy": "http://ssh",
+                           "HTTP_PROXY": "http://ssh", "all_proxy": "http://ssh"}
+        for original, expected in [
+            (b"HTTPS_PROXY=http://desktop\0", {"HTTPS_PROXY": "http://desktop"}),
+            (b"ALL_PROXY=http://desktop\0", {"ALL_PROXY": "http://desktop"}),
+            (b"PATH=/other\0", {}),
+        ]:
+            with self.subTest(original=original):
+                self.read_proc.return_value = original
+                self.wait.side_effect = [None, 66]
+                self.assertEqual(helper.restart_listener(*argv), 66)
+                self.assertEqual(self.spawn.call_args.kwargs["env"], {"PATH": "/bin", **expected})
+
+    def test_unreadable_network_environment_aborts_before_stop(self):
+        argv = self.stub_detached_listener()
+        self.read_proc.side_effect = PermissionError()
+        with self.assertRaises(SystemExit):
+            helper.restart_listener(*argv)
+        self.os.write.assert_called_once_with(1, struct.pack("!4sI", b"ENV2", 0))
+        self.signals.pidfd_send_signal.assert_not_called()
+        self.os.kill.assert_not_called()
+        self.spawn.assert_not_called()
+
+    def test_kernel_without_pidfd_waits_for_original_process(self):
+        argv = self.stub_detached_listener()
+        self.os.pidfd_open.side_effect = OSError(errno.ENOSYS, "unsupported")
+        self.wait.return_value = 66
+        with patch.object(helper, "process_start", side_effect=[123, 123, 123, None]), \
+                patch.object(helper.time, "sleep") as pause:
+            self.assertEqual(helper.restart_listener(*argv), 66)
+        self.os.kill.assert_called_once_with(44, 15)
+        self.signals.pidfd_send_signal.assert_not_called()
+        pause.assert_called_once()
+
+    def test_legacy_kernel_rejects_recycled_pid(self):
+        argv = self.stub_detached_listener()
+        del self.os.pidfd_open
+        with patch.object(helper, "process_start", side_effect=[123, 456]), \
+                self.assertRaises(SystemExit):
+            helper.restart_listener(*argv)
+        self.os.write.assert_called_once_with(1, struct.pack("!4sI", b"PEER", 0))
+        self.os.kill.assert_not_called()
+        self.spawn.assert_not_called()
+
+    def test_legacy_kernel_does_not_signal_a_replacement_during_drain(self):
+        argv = self.stub_detached_listener()
+        del self.signals.pidfd_send_signal
+        self.os.read.return_value = b"F"
+        self.select.select.return_value = ([0], [], [])
+        self.read_proc.side_effect = [
+            b"NO_PROXY=localhost\0",
+            *[b"44 (name with ) spaces) S " + b"0 " * 18 + b"123"] * 3,
+            b"44 (new) S " + b"0 " * 18 + b"456",
+        ]
+        self.wait.return_value = 66
+        with patch.object(helper.time, "monotonic", side_effect=[0, 3, 4]):
+            self.assertEqual(helper.restart_listener(*argv), 66)
+        self.os.kill.assert_called_once_with(44, 15)
+        self.os.write.assert_called_once_with(1, struct.pack("!4sI", b"DRN2", 44))
+        self.spawn.assert_not_called()
+
+    def test_pidfd_permission_failure_never_falls_back_to_numeric_signal(self):
+        argv = self.stub_detached_listener()
+        self.os.pidfd_open.side_effect = PermissionError(errno.EPERM, "denied")
+        with self.assertRaises(SystemExit):
+            helper.restart_listener(*argv)
+        self.os.write.assert_called_once_with(1, struct.pack("!4sI", b"SIG2", 0))
+        self.os.kill.assert_not_called()
+        self.spawn.assert_not_called()
 
     def test_non_detached_process_is_not_signalled(self):
         argv = self.stub_detached_listener()

@@ -78,15 +78,35 @@ test('settings count all automatic targets and open the host controls while pres
   } finally { s.module.unmount(); }
 });
 
-test('a successful file write with failed client refresh remains a failed host status with account verification guidance', () => {
-  const s = fixture('./CodexSshServersPanel.tsx', 'CodexSshServersPanel');
-  s.state.servers[0].last_sync = { verified: true, error: 'ssh_connection_refresh_failed: account_mismatch' };
-  try {
-    const status = nodes(s.render()).find(node => node.props.className === 'codex-ssh-panel__sync-status is-fail');
-    assert.ok(status);
-    assert.equal(status.props.children, 'codex.ssh.accountUnconfirmed');
-  } finally { s.module.unmount(); }
-});
+for (const [reason, key] of Object.entries({
+  account_mismatch: 'accountUnconfirmed',
+  account_unavailable: 'accountUnconfirmed',
+  ssh_daemon_environment_unavailable: 'daemonEnvironmentUnavailable',
+  ssh_daemon_stop_failed: 'daemonStopFailed',
+  ssh_daemon_account_read_failed: 'daemonAccountReadFailed',
+  ssh_daemon_account_timeout: 'daemonAccountTimeout',
+  ssh_daemon_precheck_read_failed: 'daemonPrecheckReadFailed',
+  ssh_daemon_precheck_timeout: 'daemonPrecheckTimeout',
+  ssh_daemon_reconnect_failed: 'daemonReconnectFailed',
+})) {
+  test(`a verified upload with ${reason} shows the failure on the host and in the summary`, () => {
+    const s = fixture('./CodexSshServersPanel.tsx', 'CodexSshServersPanel');
+    const result = {
+      server_id: 'a', verified: true, bundle_hash: 'verified-upload',
+      error: `ssh_connection_refresh_failed: ${reason}`,
+    };
+    s.state.servers[0].last_sync = result;
+    s.state.lastSyncResult = result;
+    try {
+      const tree = nodes(s.render());
+      for (const part of ['sync-status', 'footer']) {
+        const status = tree.find(node => node.props.className === `codex-ssh-panel__${part} is-fail`);
+        assert.equal(status?.props.children, `codex.ssh.${key}`);
+      }
+      assert.ok(!tree.some(node => node.props.children === 'codex.ssh.interruptRestart'));
+    } finally { s.module.unmount(); }
+  });
+}
 
 test('a busy host offers an interrupt only for its verified upload', async () => {
   const s = fixture('./CodexSshServersPanel.tsx', 'CodexSshServersPanel');

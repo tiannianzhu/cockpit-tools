@@ -11,6 +11,18 @@ pub(crate) async fn request(
     method: &str,
     params: Value,
 ) -> Option<Value> {
+    request_reply(socket, id, method, params)
+        .await?
+        .get("result")
+        .cloned()
+}
+
+pub(crate) async fn request_reply(
+    socket: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+    id: &mut u64,
+    method: &str,
+    params: Value,
+) -> Option<Value> {
     *id += 1;
     socket
         .send(Message::Text(
@@ -25,7 +37,7 @@ pub(crate) async fn request(
             Message::Text(text) => {
                 let reply: Value = serde_json::from_str(&text).ok()?;
                 if reply.get("id").and_then(Value::as_u64) == Some(*id) {
-                    return reply.get("result").cloned();
+                    return Some(reply);
                 }
             }
             Message::Close(_) => return None,

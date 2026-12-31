@@ -54,6 +54,9 @@ test('all refresh outcomes have localized explanations', () => {
     for (const error of ['ssh_daemon_busy', 'ssh_daemon_busy_timeout', 'ssh_daemon_idle_unconfirmed',
       'ssh_daemon_unavailable', 'ssh_daemon_probe_timeout', 'ssh_daemon_changed',
       'ssh_daemon_launch_unsupported', 'ssh_daemon_stop_pending', 'ssh_daemon_start_failed',
+      'ssh_daemon_environment_unavailable', 'ssh_daemon_stop_failed', 'ssh_daemon_account_read_failed',
+      'ssh_daemon_account_timeout', 'ssh_daemon_reconnect_failed',
+      'ssh_daemon_precheck_read_failed', 'ssh_daemon_precheck_timeout',
       'ssh_projection_changed', 'account_mismatch', 'account_unavailable',
       'ssh_daemon_restart_unconfirmed', 'ssh_daemon_restart_timeout', 'bridge_failed']) {
       const key = sshRefreshMessageKey(warning(error));
