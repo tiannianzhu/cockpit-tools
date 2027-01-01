@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { deferred, loadHookModule, settlePromises } from '../../../tests/helpers/reactHookHarness';
-import { isStandardCodexOAuthAccount } from '../../types/codex';
+import * as usageFilters from '../../utils/codexSessionUsageFilters';
+import * as usageHosts from '../../utils/codexSessionUsageHosts';
+import { isStandardCodexOAuthAccount, getCodexPlanBadgePresentation } from '../../types/codex';
 import type { CodexSessionUsageQuery, CodexSessionUsageReport, CodexSessionUsageSyncResult } from '../../types/codex';
 import { buildCodexSessionUsageQuery } from '../../utils/codexSessionUsageQuery';
 import { createInitialSessionUsageCheck } from '../../utils/codexSessionUsageCheck';
@@ -30,7 +32,7 @@ function usageReport(count: number): CodexSessionUsageReport {
 
 function sessionUsageHarness(invoke: (
   command: string, args: { query: CodexSessionUsageQuery; rebuild?: boolean },
-) => Promise<unknown>) {
+) => Promise<unknown>, accounts: object[] = []) {
   const service = loadHookModule(new URL('../../services/codexInstanceService.ts', import.meta.url), {
     '@tauri-apps/api/core': { invoke },
     '../utils/cliLaunchPath': {},
@@ -58,13 +60,15 @@ function sessionUsageHarness(invoke: (
       '../SingleSelectDropdown': { SingleSelectDropdown: 'usage-filter' },
       '../../services/codexInstanceService': service.exports,
       '../../services/codexService': {},
-      '../../stores/useCodexAccountStore': {},
-      '../../types/codex': {},
+      '../../stores/useCodexAccountStore': { useCodexAccountStore: (select: any) => select({ accounts }) },
+      '../../types/codex': { isStandardCodexOAuthAccount, getCodexPlanBadgePresentation },
       '../../utils/codexSessionUsageQuery': {
         buildCodexSessionUsageQuery: (queryRange: CodexSessionUsageRange, id: string) =>
           buildCodexSessionUsageQuery(queryRange, id, now),
       },
       '../../utils/codexSessionUsageFormat': usageFormat,
+      '../../utils/codexSessionUsageFilters': usageFilters,
+      '../../utils/codexSessionUsageHosts': usageHosts,
       '../../utils/codexSessionUsageCheck': { createInitialSessionUsageCheck },
       './CodexUsageTrend': {},
       '../../utils/codexStatsRangePreference': { normalizeCodexSessionUsageRange: () => range },
@@ -82,7 +86,7 @@ function sessionUsageHarness(invoke: (
         },
       },
       '../../utils/durableUiSettings': {},
-      './useCodexProxyExitEditor': {},
+      './useCodexProxyExitEditor': { useCodexProxyAccountName: () => (a: any) => a.id },
     });
     Object.assign(calendar, loadHookModule(
       new URL('../../hooks/useLocalCalendarRollover.ts', import.meta.url),
@@ -435,6 +439,8 @@ test('official lifetime usage follows the chosen OAuth account and distinguishes
     '../../types/codex': { isStandardCodexOAuthAccount },
     '../../utils/codexSessionUsageQuery': {},
     '../../utils/codexSessionUsageFormat': usageFormat,
+    '../../utils/codexSessionUsageFilters': usageFilters,
+    '../../utils/codexSessionUsageHosts': usageHosts,
     '../../utils/codexSessionUsageCheck': { createInitialSessionUsageCheck },
     './CodexUsageTrend': {},
     '../../utils/codexStatsRangePreference': {},
@@ -596,4 +602,135 @@ test('request pages wait while skipped and avoid duplicate fetches when revision
   await settlePromises();
   assert.equal(fetches, 1);
   panel.unmount();
+});
+
+test('fixed-range request pages reload only when a scan changes plan attribution at equal totals', async (t) => {
+  let scans = 0;
+  const h = sessionUsageHarness(async (command) => {
+    if (command === 'codex_sync_session_usage') scans++;
+    const unknown = scans < 2 ? 3 : 2;
+    // A second correction swaps two equal-sized requests between plans.
+    const revision = scans < 2 ? 'first' : scans === 2 ? 'backfill' : 'swapped';
+    const report = {
+      ...usageReport(4), revision, lastSyncedAt: 1_780_000_000 + scans,
+      byPlan: [
+        { ...usageReport(unknown).totals, key: '', label: '' },
+        { ...usageReport(4 - unknown).totals, key: 'pro', label: 'pro' },
+      ],
+    };
+    return command === 'codex_query_session_usage' ? report : { report, errors: [] };
+  })(new Date(2026, 10, 19, 10, 1));
+  t.after(h.unmount);
+  let reads = 0;
+  const requests = loadHookModule(new URL('./CodexSessionUsageRequests.tsx', import.meta.url), {
+    'react-i18next': { useTranslation: () => ({ t: (key: string) => key }) },
+    '../../utils/codexSessionUsageFormat': usageFormat,
+    '../../services/codexInstanceService': {
+      querySessionUsageRequests: async () => {
+        reads++;
+        return { rows: [], nextCursor: null };
+      },
+    },
+  });
+  t.after(requests.unmount);
+  h.render(() => h.exports.CodexSessionUsagePanel());
+  await settlePromises();
+  const props = () => nodes(h.flush()).find(n => n.type === 'usage-requests').props;
+  requests.render(() => requests.exports.CodexSessionUsageRequests(props()));
+  await settlePromises();
+  assert.equal(reads, 1);
+  for (const expected of [2, 3, 3]) {
+    detailView(h).refresh().onClick();
+    await settlePromises();
+    requests.flush();
+    await settlePromises();
+    assert.equal(reads, expected);
+  }
+});
+
+test('account estimates group aliases and preserve session and exact quota boundaries on refresh', async () => {
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  const accounts = [{ id: 'work', email: 'same@example.test', plan_type: 'business',
+    tokens: { access_token: 'fixture', id_token: 'id' },
+    quota: { hourly_percentage: 90, weekly_percentage: 50, weekly_reset_time: reset, weekly_window_minutes: 10080 } }];
+  const scans: CodexSessionUsageQuery[] = [];
+  const h = sessionUsageHarness(async (command, { query }) => {
+    const report = { ...usageReport(3), byPlan: ['business', 'self_serve_business_prolite', ''].map(key =>
+      ({ ...usageReport(1).totals, key, label: key })) };
+    if (command === 'codex_query_session_usage') return report;
+    scans.push(query);
+    return { report, errors: [] };
+  }, accounts)();
+  h.render(() => h.exports.CodexSessionUsagePanel());
+  await settlePromises();
+  const find = (predicate: (node: any) => boolean) => nodes(h.flush()).find(predicate).props;
+  const requests = () => find(n => n.type === 'usage-requests');
+  const range = () => find(n => n.props?.ariaLabel === 'codex.sessionUsage.range.label');
+  assert.equal(range().options.find((o: any) => o.value === 'currentWeek').disabled, true);
+  requests().onSelectSession('both', 'Switched');
+  h.flush();
+  await settlePromises();
+  find(n => n.type === 'button' && n.props.children === 'codex.sessionUsage.analysis.account').onClick();
+  const table = find(n => typeof n.props?.onSelect === 'function');
+  assert.deepEqual(Array.from(table.rows, (r: any) => [r.key, r.requestCount]), [['work', 2], ['unknown', 1]]);
+  table.onSelect(table.rows[0]);
+  assert.equal(range().options.find((o: any) => o.value === 'currentWeek').disabled, false);
+  range().onChange('currentWeek');
+  const { query } = requests();
+  assert.ok(query.usagePlans.includes('self_serve_business_prolite'));
+  assert.equal(query.sessionId, 'both');
+  assert.equal(query.fromTimestamp, reset - 604800);
+  assert.equal(query.toTimestamp, reset - 1);
+  detailView(h).refresh().onClick();
+  await settlePromises();
+  assert.equal(scans[scans.length - 1]?.toTimestamp, reset - 1);
+  range().onChange('previousWeek');
+  assert.equal(requests().query.toTimestamp, reset - 604801);
+  h.unmount();
+});
+
+test('custom local minutes stay applied on refresh and an invalid edit cannot broaden the range', async () => {
+  const scans: CodexSessionUsageQuery[] = [];
+  const h = sessionUsageHarness(async (command, { query }) => {
+    if (command === 'codex_query_session_usage') return usageReport(1);
+    scans.push(query);
+    return { report: usageReport(1), errors: [] };
+  })();
+  h.render(() => h.exports.CodexSessionUsagePanel());
+  await settlePromises();
+  const find = (predicate: (node: any) => boolean) => nodes(h.flush()).find(predicate).props;
+  find(n => n.props?.ariaLabel === 'codex.sessionUsage.range.label').onChange('custom');
+  const submit = (start: string, end: string) => find(n => n.type === 'form').onSubmit({
+    preventDefault() {}, currentTarget: { elements: { start: { value: start }, end: { value: end } } },
+  });
+  submit('2027-01-01T09:12', '2027-01-01T10:00');
+  const query = () => find(n => n.type === 'usage-requests').query;
+  assert.equal(query().fromTimestamp, new Date(2027, 0, 1, 9, 12).getTime() / 1000);
+  const end = new Date(2027, 0, 1, 10, 0, 59).getTime() / 1000;
+  assert.equal(query().toTimestamp, end);
+  submit('2027-01-02T09:12', '2027-01-01T10:00');
+  assert.equal(query().toTimestamp, end);
+  assert.ok(find(n => n.props?.role === 'alert'));
+  detailView(h).refresh().onClick();
+  await settlePromises();
+  assert.equal(scans[scans.length - 1]?.toTimestamp, end);
+  h.unmount();
+});
+
+test('aggregate shows host totals and warns when a host fails without loading local request details', async () => {
+  const h = sessionUsageHarness(async () => assert.fail('unexpected local call'))();
+  const report = { ...usageReport(10), byHost: [{ ...usageReport(10).totals, key: 'a', label: 'East' }],
+    missingHosts: ['West'] };
+  const source = {
+    querySessionUsage: async () => report,
+    syncSessionUsage: async () => ({ report, errors: [] }),
+  };
+  h.render(() => h.exports.CodexSessionUsagePanel({ aggregate: true, source }));
+  await settlePromises();
+  const tree = nodes(h.flush());
+  assert.equal(detailView(h).tokens(), 10);
+  assert.equal(tree.find(n => n.props?.role === 'alert')?.props.children, 'codex.sessionUsage.analysis.missingHosts');
+  assert.equal(tree.find(n => n.props?.rows)?.props.rows[0].label, 'East');
+  assert.ok(!tree.some(n => n.type === 'usage-requests'));
+  h.unmount();
 });

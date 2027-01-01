@@ -1014,6 +1014,7 @@ fn grok_47_session_report_and_request_costs_agree_across_context_boundary() {
     ));
     for rows in [
         &report.by_model,
+        &report.by_plan,
         &report.by_instance,
         &report.by_project,
         &report.by_day,

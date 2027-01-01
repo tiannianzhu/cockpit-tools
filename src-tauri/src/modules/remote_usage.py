@@ -98,8 +98,10 @@ def main(request):
         root_fd = os.open(root, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
         try:
             fcntl.flock(root_fd, fcntl.LOCK_SH)
+            # Use the desktop's day boundaries when grouping host reports.
+            env = dict(os.environ, TZ=request['timeZone']) if request.get('timeZone') else None
             result = subprocess.run([str(binary)], input=json.dumps(payload), text=True,
-                                    capture_output=True, timeout=900)
+                                    capture_output=True, timeout=900, env=env)
         finally:
             os.close(root_fd)
         if result.returncode:

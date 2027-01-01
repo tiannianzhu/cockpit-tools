@@ -41,6 +41,7 @@ interface Props {
   revision: string | object | null;
   skip?: boolean;
   lang: string;
+  accountForPlan?: (plan: string) => string;
   sessionNames?: ReadonlyMap<string, string>;
   onSelectSession: (id: string, name: string) => void;
 }
@@ -50,6 +51,7 @@ export function CodexSessionUsageRequests({
   revision,
   skip = false,
   lang,
+  accountForPlan,
   sessionNames,
   onSelectSession,
 }: Props) {
@@ -165,6 +167,7 @@ export function CodexSessionUsageRequests({
                           </div>
                           <dl>
                             {[
+                              [t(`${prefix}.account`), accountForPlan?.(row.usagePlan ?? '') ?? t(`${prefix}.unknownAccount`)],
                               [t('codex.sessionUsage.tables.instanceName'), row.instanceName],
                               [t(`${prefix}.project`), row.projectPath || project],
                               [t(`${prefix}.freshInput`), formatSessionUsageCount(fresh)],

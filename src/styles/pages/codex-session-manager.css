@@ -155,6 +155,34 @@
   max-width: 15rem;
 }
 
+.codex-session-usage__time {
+  flex-basis: 14rem;
+  min-width: min(14rem, 100%);
+}
+
+.codex-session-usage__time input {
+  min-width: 0;
+  height: 34px;
+  padding: 0 9px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.codex-session-usage__time ~ .codex-session-usage__actions {
+  margin-left: 0;
+}
+
+.codex-session-usage__scope {
+  margin-block: -6px -12px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
 .codex-session-usage__field > span {
   color: var(--text-muted);
   font-size: 11.5px;

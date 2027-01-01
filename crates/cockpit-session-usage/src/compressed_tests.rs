@@ -517,3 +517,42 @@ fn rollout_cache_tracks_exact_badge_totals_and_rejects_stale_or_legacy_checkpoin
     drop(conn);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn compressed_archive_reimports_plans_after_parser_upgrade() {
+    let dir = make_temp_dir("usage-archive-upgrade");
+    let plain = rollout_path(&dir.join("sessions"), PARENT_ID);
+    let archived = dir
+        .join("archived_sessions")
+        .join(plain.file_name().unwrap())
+        .with_extension("jsonl.zst");
+    let store = SessionUsageStore::open_path(dir.join("usage.sqlite"));
+    let instances = [UsageInstance {
+        id: "i".into(),
+        name: "Fixture".into(),
+        data_dir: dir.clone(),
+    }];
+    let log = [
+        session_meta(PARENT_ID),
+        plan_record("a", 10, 10),
+        plan_snapshot(10, 10, "plus"),
+    ];
+    write_jsonl(&plain, &log);
+    store.sync(false, &instances).unwrap();
+    // An older parser already counted the request at the active path.
+    let conn = store.open_conn().unwrap();
+    conn.execute("UPDATE session_usage_events SET usage_plan=''", [])
+        .unwrap();
+    set_meta(&conn, "usage_parser_version", "5").unwrap();
+    drop(conn);
+    write_compressed_jsonl(&archived, &log);
+    fs::remove_file(&plain).unwrap();
+
+    let result = store.sync(false, &instances).unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let report = store.query(&Default::default(), &instances).unwrap();
+    assert_eq!(report.totals.request_count, 1);
+    assert_eq!(report.by_plan[0].key, "plus");
+    assert_eq!(store.sync(false, &instances).unwrap().files_changed, 0);
+    fs::remove_dir_all(dir).unwrap();
+}

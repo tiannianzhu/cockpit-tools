@@ -14,10 +14,12 @@ struct GroupCheckpoint {
 }
 fn ensure_group_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS session_group_sync(session_id TEXT PRIMARY KEY,state TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS session_group_events(request_id TEXT PRIMARY KEY,instance_id TEXT NOT NULL,instance_name TEXT NOT NULL,session_id TEXT NOT NULL,model TEXT NOT NULL,service_tier TEXT,timestamp INTEGER NOT NULL,input_tokens INTEGER NOT NULL,cached_input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,file_path TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS session_group_events(request_id TEXT PRIMARY KEY,instance_id TEXT NOT NULL,instance_name TEXT NOT NULL,session_id TEXT NOT NULL,model TEXT NOT NULL,service_tier TEXT,timestamp INTEGER NOT NULL,input_tokens INTEGER NOT NULL,cached_input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,file_path TEXT NOT NULL,usage_plan TEXT NOT NULL DEFAULT '');
         CREATE INDEX IF NOT EXISTS idx_session_group_ledger ON session_group_sync(json_extract(state,'$.parser.ledger'));
         CREATE INDEX IF NOT EXISTS idx_session_group_events ON session_group_events(session_id);")
-        .map_err(|e|e.to_string())
+        .map_err(|e|e.to_string())?;
+    ensure_usage_plan_column(conn, "session_group_events").map_err(|e| e.to_string())?;
+    Ok(())
 }
 fn save_group(conn: &Connection, root: &str, state: &GroupCheckpoint) -> Result<(), String> {
     let mut state = state.clone();
@@ -79,7 +81,9 @@ fn sync_segmented_group(
     if saved.is_none() && unchanged && has_stats {
         return Ok(FileSyncResult::default());
     }
-    let mut state = if let Some(saved) = saved.as_ref().filter(|s| s.stamps == stamps) {
+    let mut state = if let Some(saved) = saved.as_ref().filter(|s| {
+        s.stamps == stamps && s.parser.version == PARSER_CHECKPOINT_VERSION
+    }) {
         saved.clone()
     } else {
         // Reclaim an interrupted/obsolete stage before recording a new manifest.
@@ -223,18 +227,22 @@ fn sync_segmented_group(
                         |r| r.get(0),
                     )
                     .map_err(|e| e.to_string())?;
-                tx.execute("INSERT OR REPLACE INTO session_group_events VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![id,instance.id,instance.name,root_id,event.model,event.service_tier,event.timestamp.map(|t|t.timestamp()).unwrap_or(0),event.delta.input as i64,event.delta.cached_input as i64,event.delta.output as i64,stamps[state.segment].0]).map_err(|e|e.to_string())?;
+                tx.execute("INSERT OR REPLACE INTO session_group_events VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![id,instance.id,instance.name,root_id,event.model,event.service_tier,event.timestamp.map(|t|t.timestamp()).unwrap_or(0),event.delta.input as i64,event.delta.cached_input as i64,event.delta.output as i64,stamps[state.segment].0,event.usage_plan]).map_err(|e|e.to_string())?;
                 if existed {
                     result.skipped += 1
                 } else {
                     result.imported += 1
                 }
             }
+            let prefix = format!("{SEGMENT_REQUEST_ID_PREFIX}:{root_id}:{name}:");
+            apply_request_updates(
+                &tx, "session_group_events", &stamps[state.segment].0, &prefix, parsed.request_updates,
+            )?;
             let repairing = backfill_guardian_batch(
                 &tx,
                 "session_group_events",
                 &stamps[state.segment].0,
-                &format!("{SEGMENT_REQUEST_ID_PREFIX}:{root_id}:{name}:"),
+                &prefix,
                 &mut parsed.checkpoint,
             )?;
             state.parser = parsed.checkpoint;
@@ -273,8 +281,8 @@ fn sync_segmented_group(
             let next:Option<i64>=conn.query_row("SELECT MAX(id) FROM(SELECT rowid AS id FROM session_group_events WHERE session_id=?1 AND rowid>?2 ORDER BY rowid LIMIT 32)",params![root_id,state.copy_cursor],|r|r.get(0)).map_err(|e|e.to_string())?;
             let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
             if let Some(next) = next {
-                tx.execute("INSERT INTO session_usage_events(request_id,instance_id,instance_name,session_id,model,service_tier,timestamp,input_tokens,cached_input_tokens,output_tokens,file_path)
-                    SELECT request_id,instance_id,instance_name,session_id,model,service_tier,timestamp,input_tokens,cached_input_tokens,output_tokens,file_path FROM session_group_events WHERE session_id=?1 AND rowid>?2 AND rowid<=?3",params![root_id,state.copy_cursor,next]).map_err(|e|e.to_string())?;
+                tx.execute("INSERT INTO session_usage_events(request_id,instance_id,instance_name,session_id,model,service_tier,timestamp,input_tokens,cached_input_tokens,output_tokens,file_path,usage_plan)
+                    SELECT request_id,instance_id,instance_name,session_id,model,service_tier,timestamp,input_tokens,cached_input_tokens,output_tokens,file_path,usage_plan FROM session_group_events WHERE session_id=?1 AND rowid>?2 AND rowid<=?3",params![root_id,state.copy_cursor,next]).map_err(|e|e.to_string())?;
                 state.copy_cursor = next;
             } else {
                 state.phase = 3

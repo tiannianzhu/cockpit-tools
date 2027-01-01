@@ -25,7 +25,9 @@ import type {
 } from '../../types/codex';
 import type { InstanceProfile } from '../../types/instance';
 import { useCodexInstanceStore } from '../../stores/useCodexInstanceStore';
-import { validateSessionImportPaths } from '../../services/codexInstanceService';
+import { combinedUsageSource } from '../../utils/codexSessionUsageHosts';
+import { remoteUsageSource } from '../../services/remoteCodexSessionService';
+import { validateSessionImportPaths, syncSessionUsage, querySessionUsage } from '../../services/codexInstanceService';
 import {
   type CodexArchiveFilter,
   type CodexSessionKindFilter,
@@ -87,6 +89,13 @@ export function CodexSessionManager({ host, onHostChange, initialView = 'list' }
   const fetchServers = useSshServerStore((state) => state.fetchServers);
   const error = useSshServerStore((state) => state.error);
   useEffect(() => { void fetchServers(); }, [fetchServers]);
+  const allHosts = host === 'all' && servers.length > 0;
+  const aggregate = useMemo(() => allHosts ? combinedUsageSource([
+    { id: 'local', name: t('codex.remoteSessions.local', '本地'), syncSessionUsage, querySessionUsage },
+    ...servers.map(server => ({
+      id: server.id, name: server.name || server.host, ...remoteUsageSource(server.id),
+    })),
+  ]) : null, [allHosts, servers, t]);
   const remoteHost = servers.find((server) => server.id === host);
   return (
     <div className="codex-session-host-workspace">
@@ -97,8 +106,9 @@ export function CodexSessionManager({ host, onHostChange, initialView = 'list' }
             ariaLabel={t('codex.remoteSessions.host', '会话所在主机')}
             options={[
               { value: 'local', label: t('codex.remoteSessions.local', '本地') },
+              ...(servers.length ? [{ value: 'all', label: t('codex.sessionUsage.analysis.allHosts') }] : []),
               ...servers.map((server) => ({ value: server.id, label: server.name || server.host })),
-              ...(host !== 'local' && !remoteHost ? [{ value: host, label: t('codex.remoteSessions.unavailable', '主机已移除或不可用') }] : []),
+              ...(host !== 'local' && !allHosts && !remoteHost ? [{ value: host, label: t('codex.remoteSessions.unavailable', '主机已移除或不可用') }] : []),
             ]} />
         </div>
         <button type="button" className="btn btn-secondary" onClick={() => setShowHosts(true)}>
@@ -107,7 +117,12 @@ export function CodexSessionManager({ host, onHostChange, initialView = 'list' }
       </div>
       <CodexSshSyncModal open={showHosts} onClose={() => setShowHosts(false)} />
       {error && <p className="codex-remote-session-error" role="alert">{error}</p>}
-      {remoteHost ? (
+      {aggregate ? (
+        <section className="codex-session-manager">
+          <CodexSessionUsagePanel aggregate source={aggregate} onBack={() => onHostChange('local')}
+            key={JSON.stringify(servers.map(s => [s.id, s.host, s.port, s.username, s.codex_home]))} />
+        </section>
+      ) : remoteHost ? (
         <RemoteCodexSessionManager
           key={JSON.stringify([remoteHost.id, remoteHost.host, remoteHost.port, remoteHost.username, remoteHost.codex_home])}
           serverId={remoteHost.id} serverName={remoteHost.name || remoteHost.host} />

@@ -9,7 +9,12 @@ import { SingleSelectDropdown, type SingleSelectOption } from '../SingleSelectDr
 import * as codexInstanceService from '../../services/codexInstanceService';
 import { getCodexProfileLifetimeTokens } from '../../services/codexService';
 import { useCodexAccountStore } from '../../stores/useCodexAccountStore';
-import { isStandardCodexOAuthAccount } from '../../types/codex';
+import { getCompleteSessionUsageCost, mergeUsageRows, type SessionUsageSource } from '../../utils/codexSessionUsageHosts';
+import {
+  accountPlanFilter, customUsagePeriod, usageMinuteInput, usagePlanOwners, weeklyUsagePeriod,
+  weeklyUsageReset, type UsageCycle, type UsagePeriod,
+} from '../../utils/codexSessionUsageFilters';
+import { getCodexPlanBadgePresentation, isStandardCodexOAuthAccount } from '../../types/codex';
 import type {
   CodexSessionUsageQuery,
   CodexSessionUsageSyncResult,
@@ -49,7 +54,7 @@ import {
 import '../usage/usageEditorial.css';
 
 const ANALYSIS = 'codex.sessionUsage.analysis';
-type UsageTab = 'requests' | 'model' | 'instance' | 'project';
+type UsageTab = 'host' | 'account' | 'requests' | 'model' | 'instance' | 'project';
 type UsageSort = 'totalTokens' | 'requestCount' | 'estimatedCostUsd';
 type UsageSnapshot = {
   scope: CodexSessionUsageQuery;
@@ -70,20 +75,9 @@ function useSessionUsageCalendar(range: CodexSessionUsageRange) {
   return { day, visible };
 }
 
-function getCompleteSessionUsageCost(report: CodexSessionUsageReport | null) {
-  // The backend sum includes only models with known prices.
-  if (report?.byModel.some((row) => row.estimatedCostUsd == null)) return undefined;
-  return report?.totals.estimatedCostUsd;
-}
-
 function resolveUnpricedSessionUsageTitleKey(report: CodexSessionUsageReport | null): string {
   const hasPricedModel = report?.byModel.some((row) => row.estimatedCostUsd != null) ?? false;
   return hasPricedModel ? `${ANALYSIS}.unpriced` : `${ANALYSIS}.noModelPricing`;
-}
-
-export interface SessionUsageSource {
-  querySessionUsage: (query: CodexSessionUsageQuery) => Promise<CodexSessionUsageReport>;
-  syncSessionUsage: (options: { rebuild?: boolean; query?: CodexSessionUsageQuery }) => Promise<CodexSessionUsageSyncResult>;
 }
 
 // List and detail views share one initial check per mounted manager.
@@ -248,7 +242,7 @@ function UsageBreakdownTable({
           ) : (
             rows.map((row) => (
               <tr key={row.key || row.label}>
-                <td title={row.key || row.label}>
+                <td title={row.key.includes('/') ? row.key : row.label || row.key}>
                   {onSelect ? (
                     <button type="button" className="btn codex-session-usage__row-button" onClick={() => onSelect(row)}>
                       <span>{row.label || row.key || '—'}</span><ChevronRight size={14} aria-hidden="true" />
@@ -438,11 +432,13 @@ export function CodexSessionUsagePanel({
   initialCheck,
   onBack,
   sessionNames,
+  aggregate = false,
   source = codexInstanceService,
 }: {
   initialCheck?: InitialUsageCheck;
   onBack?: () => void;
   sessionNames?: ReadonlyMap<string, string>;
+  aggregate?: boolean;
   source?: SessionUsageSource;
 } = {}) {
   const local = source === codexInstanceService;
@@ -456,7 +452,37 @@ export function CodexSessionUsagePanel({
   const [model, setModel] = useState('');
   const [project, setProject] = useState<string>();
   const [session, setSession] = useState<{ id: string; name: string }>();
-  const [tab, setTab] = useState<UsageTab>(local ? 'requests' : 'model');
+  const projects = local || aggregate;
+  const [tab, setTab] = useState<UsageTab>(local ? 'requests' : aggregate ? 'host' : 'model');
+  const accounts = useCodexAccountStore(state => state.accounts);
+  const accountName = useCodexProxyAccountName();
+  const owners = useMemo(() => usagePlanOwners(accounts), [accounts]);
+  const [accountId, setAccountId] = useState('');
+  const accountOptions: SingleSelectOption[] = [{ value: '', label: t(`${ANALYSIS}.allAccounts`) }];
+  const known = new Set(owners.values());
+  for (const account of accounts) {
+    if (known.has(account.id)) {
+      accountOptions.push({ value: account.id, label: getCodexPlanBadgePresentation(account).label + ' · ' + accountName(account) });
+    }
+  }
+  accountOptions.push({ value: 'unknown', label: t(`${ANALYSIS}.unknownAccount`) });
+  const names = new Map(accountOptions.map(o => [o.value, o.label]));
+  const accountForPlan = (plan: string) => names.get(owners.get(plan) ?? 'unknown')!;
+  const reset = weeklyUsageReset(accounts.find(a => a.id === accountId)?.quota);
+  const now = Math.floor(Date.now() / 1000);
+  const canUseWeek = !!reset && reset > now && reset <= now + 604800;
+  const [period, setPeriod] = useState<UsageCycle | 'custom' | null>(null);
+  const [custom, setCustom] = useState<UsagePeriod>(() => {
+    const minute = now - now % 60;
+    return { fromTimestamp: minute - 86400, toTimestamp: minute + 59 };
+  });
+  const [invalidTime, setInvalidTime] = useState(false);
+  const bounds = period === 'custom' ? custom
+    : period && canUseWeek ? weeklyUsagePeriod(reset, period) : null;
+  useEffect(() => {
+    if (accountId && accountId !== 'unknown' && !known.has(accountId)) setAccountId('');
+    if (period && period !== 'custom' && !canUseWeek) setPeriod(null);
+  }, [accountId, canUseWeek, owners, period]);
   const [sort, setSort] = useState<UsageSort>('totalTokens');
   const [snapshot, setSnapshot] = useState<UsageSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
@@ -471,13 +497,16 @@ export function CodexSessionUsagePanel({
 
   const query = useMemo<CodexSessionUsageQuery>(() => ({
     ...buildUsageQuery(range, instanceId),
-    ...(local ? {
-      model: model || undefined,
+    ...accountPlanFilter(accountId, owners),
+    ...bounds,
+    model: model || undefined,
+    ...(projects ? {
       projectKey: project,
       sessionId: session?.id,
       includeProjects: true,
     } : {}),
-  }), [instanceId, local, model, project, range, queryDay, session?.id]);
+  }), [instanceId, projects, model, project, range, queryDay, session?.id, accountId, owners,
+    bounds?.fromTimestamp, bounds?.toTimestamp]);
   const latestQuery = useRef(query);
   const latestReadQuery = useRef(query);
 
@@ -514,7 +543,7 @@ export function CodexSessionUsagePanel({
     if (!mounted.current || scanInProgress.current) return;
     scanInProgress.current = true;
     const initialQuery = latestQuery.current;
-    const syncQuery = { ...initialQuery, ...buildUsageQuery(range, instanceId) };
+    const syncQuery = period ? initialQuery : { ...initialQuery, ...buildUsageQuery(range, instanceId) };
     setSyncing(true);
     setRebuilding(rebuild);
     setScanError('');
@@ -561,7 +590,7 @@ export function CodexSessionUsagePanel({
         setRebuilding(false);
       }
     }
-  }, [instanceId, loadCached, range, source, t]);
+  }, [instanceId, loadCached, period, range, source, t]);
 
   useEffect(() => {
     latestQuery.current = query;
@@ -584,7 +613,7 @@ export function CodexSessionUsagePanel({
   }, [day, initialCheck, range, runSync, syncing, visible]);
 
   useEffect(() => {
-    if (!local) return;
+    if (!projects) return;
     let active = true;
     const subscription = listen('codex-session-usage-projects-updated', () => {
       if (active) void loadCached(latestQuery.current, latestReadQuery.current);
@@ -594,7 +623,7 @@ export function CodexSessionUsagePanel({
       active = false;
       void subscription.then((unlisten) => unlisten(), () => {});
     };
-  }, [loadCached, local]);
+  }, [loadCached, projects]);
 
   const handleRebuild = useCallback(async () => {
     const confirmed = await confirmDialog(
@@ -622,9 +651,8 @@ export function CodexSessionUsagePanel({
     fromTimestamp: detailFromTimestamp,
     toTimestamp: detailToTimestamp,
   }), [query, detailFromTimestamp, detailToTimestamp]);
-  const requestsRevision = report
-    ? `${report.eventCount}:${report.totals.requestCount}:${report.totals.totalTokens}`
-    : null;
+  // Plan corrections can leave even the per-plan totals unchanged.
+  const requestsRevision = report?.revision ?? null;
 
   const rangeOptions = useMemo<SingleSelectOption[]>(
     () => [
@@ -633,8 +661,13 @@ export function CodexSessionUsagePanel({
       { value: '30d', label: t('codex.sessionUsage.range.30d', '近 30 天') },
       { value: 'month', label: t('codex.sessionUsage.range.month', '本月') },
       { value: 'all', label: t('codex.sessionUsage.range.all', '全部') },
+      { value: 'custom', label: t(`${ANALYSIS}.custom`) },
+      ...['currentWeek', 'previousWeek'].map(value => ({
+        value, label: t(`${ANALYSIS}.${value}`), disabled: !canUseWeek,
+        title: canUseWeek ? undefined : t(`${ANALYSIS}.selectWeekAccount`),
+      })),
     ],
-    [t],
+    [canUseWeek, t],
   );
   const instanceOptions = useMemo<SingleSelectOption[]>(
     () => [
@@ -669,7 +702,14 @@ export function CodexSessionUsagePanel({
     { value: 'requestCount', label: t('codex.sessionUsage.cards.requests') },
     { value: 'estimatedCostUsd', label: t(`${ANALYSIS}.referenceCost`) },
   ];
+  const tabs: UsageTab[] = local ? ['requests'] : aggregate ? ['host'] : [];
+  tabs.push('account', 'model', 'instance');
+  if (projects) tabs.push('project');
   const breakdown = {
+    host: report?.byHost ?? [],
+    account: mergeUsageRows((report?.byPlan ?? []).map(row => ({
+      ...row, key: owners.get(row.key) ?? 'unknown', label: accountForPlan(row.key),
+    }))),
     model: report?.byModel ?? [],
     instance: report?.byInstance ?? [],
     project: report?.byProject ?? [],
@@ -678,6 +718,7 @@ export function CodexSessionUsagePanel({
     (right[sort] ?? -1) - (left[sort] ?? -1) || left.label.localeCompare(right.label, lang),
   );
   const selectBreakdown = (row: CodexSessionUsageBreakdownRow) => {
+    if (tab === 'account') setAccountId(row.key);
     if (tab === 'model') setModel(row.key);
     if (tab === 'instance') setInstanceId(row.key);
     if (tab === 'project') setProject(row.key);
@@ -745,9 +786,11 @@ export function CodexSessionUsagePanel({
   }, [report?.byModel, t]);
   const lastSyncedLabel = formatRelativeSyncTime(report?.lastSyncedAt, isZh);
   const error = scanError || readError;
-  const isTodayRange = range === 'today';
+  const hourly = bounds
+    ? Math.floor(bounds.toTimestamp / 3600) - Math.floor(bounds.fromTimestamp / 3600) < 48
+    : range === 'today';
   const sessionTrend = useMemo<UsageTrendPoint[]>(() => {
-    if (isTodayRange) {
+    if (hourly) {
       const hourRows = report?.byHour ?? [];
       const hourMap = new Map<number, CodexSessionUsageBreakdownRow>();
       for (const row of hourRows) {
@@ -811,7 +854,7 @@ export function CodexSessionUsagePanel({
       }))
       .filter((point) => Number.isFinite(point.bucketStart))
       .sort((left, right) => left.bucketStart - right.bucketStart);
-  }, [isTodayRange, query.fromTimestamp, query.toTimestamp, report?.byDay, report?.byHour, report?.fromTimestamp, report?.toTimestamp]);
+  }, [hourly, query.fromTimestamp, query.toTimestamp, report?.byDay, report?.byHour, report?.fromTimestamp, report?.toTimestamp]);
 
   return (
     <div className="codex-session-usage">
@@ -835,17 +878,29 @@ export function CodexSessionUsagePanel({
         <label className="codex-session-usage__field">
           <span>{t('codex.sessionUsage.range.label', '时间范围')}</span>
           <SingleSelectDropdown variant="compact"
-            value={range}
+            value={period ?? range}
             options={rangeOptions}
             onChange={(value) => {
+              setInvalidTime(false);
+              if (value === 'custom' || value === 'currentWeek' || value === 'previousWeek') {
+                setPeriod(value);
+                return;
+              }
+              setPeriod(null);
               const nextRange = normalizeCodexSessionUsageRange(value);
               previewDurableUiSetting(CODEX_SESSION_USAGE_RANGE_STORAGE_KEY, nextRange);
             }}
             ariaLabel={t('codex.sessionUsage.range.label', '时间范围')}
-            menuWidth={140}
-            menuMaxHeight={220}
+            menuWidth={215}
+            menuMaxHeight={320}
           />
         </label>
+        <div className="codex-session-usage__field">
+          <span>{t(`${ANALYSIS}.account`)}</span>
+          <SingleSelectDropdown variant="compact" value={accountId} options={accountOptions} onChange={setAccountId}
+            ariaLabel={t(`${ANALYSIS}.account`)} menuWidth={300}
+            search={{ label: t('common.search'), emptyLabel: t(`${ANALYSIS}.noResults`) }} />
+        </div>
         <label className="codex-session-usage__field">
           <span>{t('codex.sessionUsage.instance.label', '实例')}</span>
           <SingleSelectDropdown variant="compact"
@@ -857,7 +912,7 @@ export function CodexSessionUsagePanel({
             menuMaxHeight={260}
           />
         </label>
-        {local && <>
+        {projects && <>
           <div className="codex-session-usage__field">
             <span>{t('codex.sessionUsage.tables.modelName')}</span>
             <SingleSelectDropdown variant="compact" value={model} options={modelOptions} onChange={setModel}
@@ -896,6 +951,34 @@ export function CodexSessionUsagePanel({
         </div>
       </div>
 
+      {period === 'custom' && (
+        <form className="codex-session-usage__toolbar" onSubmit={event => {
+          event.preventDefault();
+          const { start, end } = event.currentTarget.elements as HTMLFormControlsCollection & Record<'start' | 'end', HTMLInputElement>;
+          const next = customUsagePeriod(start.value, end.value);
+          setInvalidTime(!next);
+          if (next) setCustom(next);
+        }}>
+          {(['start', 'end'] as const).map(name => (
+            <label className="codex-session-usage__field codex-session-usage__time" key={name}>
+              <span>{t(`${ANALYSIS}.${name}`)}</span>
+              <input className="form-input" type="datetime-local" name={name} required
+                defaultValue={usageMinuteInput(new Date((name === 'start' ? custom.fromTimestamp : custom.toTimestamp) * 1000))} />
+            </label>
+          ))}
+          <div className="codex-session-usage__actions">
+            <button type="submit" className="btn btn-secondary">{t(`${ANALYSIS}.apply`)}</button>
+          </div>
+          {invalidTime && <span className="codex-session-usage__error" role="alert">{t(`${ANALYSIS}.invalidTime`)}</span>}
+        </form>
+      )}
+      <div className="codex-session-usage__scope">
+        {bounds && <div role="status">
+          {t(period === 'custom' ? `${ANALYSIS}.selectedScope` : `${ANALYSIS}.weekEstimate`)}{' '}
+          {new Date(bounds.fromTimestamp * 1000).toLocaleString(lang)} – {new Date(bounds.toTimestamp * 1000).toLocaleString(lang)}
+        </div>}
+        <div>{t(`${ANALYSIS}.accountEstimate`)} {!canUseWeek && t(`${ANALYSIS}.selectWeekAccount`)}</div>
+      </div>
       <div className="codex-session-usage__status" role="status">
         {syncing
           ? t('codex.sessionUsage.status.scanning', '正在扫描会话日志…')
@@ -932,6 +1015,9 @@ export function CodexSessionUsagePanel({
         ) : null}
       </div>
 
+      {!!report?.missingHosts?.length && <div className="codex-session-usage__error" role="alert">
+        {t(`${ANALYSIS}.missingHosts`, { hosts: report.missingHosts.join(', ') })}
+      </div>}
       {error ? <div className="codex-session-usage__error">{error}</div> : null}
 
       {session && (
@@ -1002,7 +1088,7 @@ export function CodexSessionUsagePanel({
         <CodexUsageTrend
           points={sessionTrend}
           metrics={['totalTokens', 'requestCount']}
-          hourly={isTodayRange}
+          hourly={hourly}
           title={t('codex.sessionUsage.title')}
           emptyLabel={t('codex.sessionUsage.empty.title')}
           labels={{
@@ -1015,7 +1101,7 @@ export function CodexSessionUsagePanel({
       <section className="codex-session-usage__analysis" aria-busy={loading}>
         <div className="codex-session-usage__analysis-header">
           <div className="codex-session-usage__tabs" role="group" aria-label={t('codex.sessionUsage.title')}>
-            {(local ? ['requests', 'model', 'instance', 'project'] as const : ['model', 'instance'] as const).map((item) => (
+            {tabs.map((item) => (
               <button key={item} type="button" className="btn codex-session-usage__tab"
                 aria-pressed={tab === item} onClick={() => setTab(item)}>
                 {t(item === 'model' ? 'codex.sessionUsage.tables.modelName'
@@ -1035,7 +1121,7 @@ export function CodexSessionUsagePanel({
         {tab === 'requests' ? (
           <CodexSessionUsageRequests key={JSON.stringify(query)} query={detailQuery} revision={requestsRevision}
             skip={loading && !report}
-            lang={lang} sessionNames={sessionNames}
+            lang={lang} sessionNames={sessionNames} accountForPlan={accountForPlan}
             onSelectSession={(id, name) => setSession({ id, name })} />
         ) : (
           <UsageBreakdownTable
@@ -1043,7 +1129,7 @@ export function CodexSessionUsagePanel({
               ...row, label: usageProjectLabel(row.label) || t(`${ANALYSIS}.unknownProject`),
             })) : sortedRows}
             keyLabel={t(tab === 'model' ? 'codex.sessionUsage.tables.modelName'
-              : tab === 'instance' ? 'codex.sessionUsage.tables.instanceName' : `${ANALYSIS}.project`)}
+              : tab === 'instance' ? 'codex.sessionUsage.tables.instanceName' : `${ANALYSIS}.${tab}`)}
             emptyLabel={t(loading ? 'common.loading' : `${ANALYSIS}.noResults`)}
             showEstimatedCost
             lang={lang}

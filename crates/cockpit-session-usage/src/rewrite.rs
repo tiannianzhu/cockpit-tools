@@ -13,11 +13,14 @@ fn ensure_rewrite_schema(conn: &mut Connection) -> Result<(), String> {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS session_rewrite_state(file_path TEXT PRIMARY KEY,cursor INTEGER NOT NULL DEFAULT 0,phase INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS session_rewrite_events(request_id TEXT PRIMARY KEY,instance_id TEXT NOT NULL,instance_name TEXT NOT NULL,session_id TEXT NOT NULL,model TEXT NOT NULL,service_tier TEXT,timestamp INTEGER NOT NULL,input_tokens INTEGER NOT NULL,cached_input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,file_path TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS session_rewrite_events(request_id TEXT PRIMARY KEY,instance_id TEXT NOT NULL,instance_name TEXT NOT NULL,session_id TEXT NOT NULL,model TEXT NOT NULL,service_tier TEXT,timestamp INTEGER NOT NULL,input_tokens INTEGER NOT NULL,cached_input_tokens INTEGER NOT NULL,output_tokens INTEGER NOT NULL,file_path TEXT NOT NULL,usage_plan TEXT NOT NULL DEFAULT '');
         CREATE INDEX IF NOT EXISTS idx_rewrite_file ON session_rewrite_events(file_path);
         CREATE INDEX IF NOT EXISTS idx_rewrite_time ON session_rewrite_events(timestamp);").map_err(|e|e.to_string())?;
     ensure_pricing_columns(&tx, SESSION_REWRITE_ROLLUP.source, "session_rewrite_v2")
         .map_err(|error| error.to_string())?;
+    if !ensure_usage_plan_column(&tx, SESSION_REWRITE_ROLLUP.source).map_err(|e| e.to_string())? {
+        drop_session_rollup(&tx, SESSION_REWRITE_ROLLUP.prefix).map_err(|e| e.to_string())?;
+    }
     tx.commit().map_err(|error| error.to_string())?;
     SESSION_REWRITE_ROLLUP
         .ensure_with_max(conn, Some("context_input_tokens"))
@@ -65,7 +68,7 @@ fn prepare_rewrite_batch(conn: &Connection, path: &str) -> Result<bool, String> 
         0 => {
             let next:Option<i64>=tx.query_row("SELECT MAX(source_id) FROM (SELECT rowid AS source_id FROM session_usage_events WHERE file_path=?1 AND rowid>?2 ORDER BY rowid LIMIT 32)",params![path,cursor],|r|r.get(0)).map_err(|e|e.to_string())?;
             if let Some(next) = next {
-                tx.execute("INSERT OR IGNORE INTO session_rewrite_events(request_id,instance_id,instance_name,session_id,model,service_tier,timestamp,input_tokens,cached_input_tokens,output_tokens,file_path) SELECT request_id,instance_id,instance_name,session_id,model,service_tier,timestamp,input_tokens,cached_input_tokens,output_tokens,file_path FROM session_usage_events WHERE file_path=?1 AND rowid>?2 AND rowid<=?3",params![path,cursor,next]).map_err(|e|e.to_string())?;
+                tx.execute("INSERT OR IGNORE INTO session_rewrite_events(request_id,instance_id,instance_name,session_id,model,service_tier,timestamp,input_tokens,cached_input_tokens,output_tokens,file_path,usage_plan) SELECT request_id,instance_id,instance_name,session_id,model,service_tier,timestamp,input_tokens,cached_input_tokens,output_tokens,file_path,usage_plan FROM session_usage_events WHERE file_path=?1 AND rowid>?2 AND rowid<=?3",params![path,cursor,next]).map_err(|e|e.to_string())?;
                 tx.execute(
                     "UPDATE session_rewrite_state SET cursor=?1 WHERE file_path=?2",
                     params![next, path],

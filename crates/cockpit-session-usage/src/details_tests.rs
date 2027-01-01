@@ -34,6 +34,7 @@ fn request_pages_follow_the_published_snapshot_and_keep_pricing_groups() {
         project_key: Some("/work/project".into()),
         session_id: Some("session".into()),
         include_projects: true,
+        ..Default::default()
     };
     let instances = [UsageInstance {
         id: "i".into(),
@@ -300,6 +301,7 @@ fn compressed_segments_publish_each_own_project_and_filter_by_canonical_session(
 
     let mut legacy_report = serde_json::to_value(&report).unwrap();
     for key in [
+        "byPlan",
         "byProject",
         "projectsPending",
         "modelOptions",
@@ -310,6 +312,7 @@ fn compressed_segments_publish_each_own_project_and_filter_by_canonical_session(
     let decoded: CodexSessionUsageReport = serde_json::from_value(legacy_report).unwrap();
     assert_eq!(decoded.totals.request_count, report.totals.request_count);
     assert_eq!(decoded.session_tokens.unwrap()[0].input_tokens, 130);
+    assert!(decoded.by_plan.is_empty());
     assert!(decoded.by_project.is_empty());
     assert!(!decoded.projects_pending);
     fs::remove_dir_all(dir).unwrap();

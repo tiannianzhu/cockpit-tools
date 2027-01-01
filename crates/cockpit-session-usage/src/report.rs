@@ -4,7 +4,7 @@ static USAGE_REPORT_CACHE: RwLock<Option<Arc<UsageReportSnapshot>>> = RwLock::ne
 
 struct UsageReportSnapshot {
     db_path: PathBuf,
-    generation: Vec<u8>,
+    generation: String,
     timezone: (Option<String>, i32, Option<std::ffi::OsString>),
     query: CodexSessionUsageQuery,
     breakdowns: UsageBreakdowns,
@@ -19,8 +19,10 @@ impl UsageReportSnapshot {
     fn cacheable(&self) -> bool {
         const MAX_ROWS: usize = 8192;
         const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
-        let mut entries = 0;
+        let plans = self.query.usage_plans.as_deref().unwrap_or_default();
+        let mut entries = plans.len();
         let mut bytes = self.db_path.as_os_str().len()
+            + plans.iter().map(String::len).sum::<usize>()
             + [
                 &self.query.instance_id,
                 &self.query.model,
@@ -35,6 +37,7 @@ impl UsageReportSnapshot {
             .breakdowns
             .by_model
             .iter()
+            .chain(&self.breakdowns.by_plan)
             .chain(&self.breakdowns.by_instance)
             .chain(&self.breakdowns.by_project)
             .chain(&self.breakdowns.by_day)
@@ -131,9 +134,9 @@ impl SessionUsageStore {
     ) -> Result<Arc<UsageReportSnapshot>, String> {
         // This first read pins the same SQLite snapshot used for all report
         // sections and live sync metadata.
-        let generation: Vec<u8> = conn
+        let generation: String = conn
             .query_row(
-                "SELECT generation FROM session_usage_report_revision WHERE id=1",
+                "SELECT hex(generation) FROM session_usage_report_revision WHERE id=1",
                 [],
                 |row| row.get(0),
             )

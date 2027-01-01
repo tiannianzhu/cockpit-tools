@@ -572,6 +572,8 @@ export interface CodexSessionUsageInstanceOption {
 }
 
 export interface CodexSessionUsageQuery {
+  usagePlans?: string[];
+  excludeUsagePlans?: boolean;
   fromTimestamp?: number | null;
   toTimestamp?: number | null;
   instanceId?: string | null;
@@ -587,6 +589,7 @@ export interface CodexSessionUsageCursor {
 }
 
 export interface CodexSessionUsageRequest extends CodexSessionUsageCursor {
+  usagePlan?: string;
   instanceId: string;
   instanceName: string;
   sessionId: string;
@@ -608,6 +611,10 @@ export interface CodexSessionUsagePage {
 }
 
 export interface CodexSessionUsageReport {
+  revision?: string;
+  byPlan?: CodexSessionUsageBreakdownRow[];
+  byHost?: CodexSessionUsageBreakdownRow[];
+  missingHosts?: string[];
   sessionTokens?: CodexSessionTokenStats[];
   totals: CodexSessionUsageTotals;
   byModel: CodexSessionUsageBreakdownRow[];

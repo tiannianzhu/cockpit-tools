@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { confirm, open as chooseFile } from '@tauri-apps/plugin-dialog';
 import { Folder, Upload } from 'lucide-react';
 import { CodexSessionRowActions } from './CodexSessionRowActions';
-import { CodexSessionUsageSummary, CodexSessionUsagePanel, useInitialSessionUsageCheck, type SessionUsageSource } from './CodexSessionUsagePanel';
+import { CodexSessionUsageSummary, CodexSessionUsagePanel, useInitialSessionUsageCheck } from './CodexSessionUsagePanel';
 import { CodexSessionList } from './CodexSessionList';
 import { SessionPreviewHost } from './CodexSessionPreview';
 import { CodexSessionSearch } from './CodexSessionSearch';
@@ -24,10 +24,7 @@ export function RemoteCodexSessionManager({ serverId, serverName }: { serverId: 
   const { t } = useTranslation();
   const [usageView, setUsageView] = useState(false);
   const [usageReport, setUsageReport] = useState<CodexSessionUsageReport | null>(null);
-  const usageSource = useMemo<SessionUsageSource>(() => ({
-    querySessionUsage: query => remote.querySessionUsage(serverId, query),
-    syncSessionUsage: options => remote.syncSessionUsage(serverId, options.query, options.rebuild),
-  }), [serverId]);
+  const usageSource = useMemo(() => remote.remoteUsageSource(serverId), [serverId]);
   const initialUsageCheck = useInitialSessionUsageCheck(usageSource);
   const sessionTokens = useMemo(() => new Map(usageReport?.sessionTokens?.map(value => [value.sessionId, value]) ?? []), [usageReport]);
   const [query, setQuery] = useState('');

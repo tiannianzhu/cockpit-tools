@@ -143,6 +143,7 @@ pub fn apply_report_cost(report: &mut CodexSessionUsageReport) {
         .by_day
         .iter_mut()
         .chain(&mut report.by_hour)
+        .chain(&mut report.by_plan)
         .chain(&mut report.by_instance)
         .chain(&mut report.by_project)
     {

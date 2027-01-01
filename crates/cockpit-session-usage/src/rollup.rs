@@ -10,6 +10,7 @@ const SESSION_USAGE_ROLLUP: usage_rollup::Rollup = usage_rollup::Rollup {
         "session_id",
         "service_tier",
         "pricing_band",
+        "usage_plan",
     ],
     metrics: &[
         usage_rollup::Metric {
@@ -83,6 +84,7 @@ fn drop_session_rollup(conn: &Connection, prefix: &str) -> rusqlite::Result<()> 
 struct UsageBreakdowns {
     totals: CodexSessionUsageTotals,
     by_model: Vec<CodexSessionUsageBreakdownRow>,
+    by_plan: Vec<CodexSessionUsageBreakdownRow>,
     by_instance: Vec<CodexSessionUsageBreakdownRow>,
     by_project: Vec<CodexSessionUsageBreakdownRow>,
     by_day: Vec<CodexSessionUsageBreakdownRow>,
@@ -161,13 +163,18 @@ impl BreakdownBucket {
     }
 }
 
-fn sort_breakdown_by_tokens(rows: &mut [CodexSessionUsageBreakdownRow]) {
+fn rows_by_tokens(buckets: HashMap<String, BreakdownBucket>) -> Vec<CodexSessionUsageBreakdownRow> {
+    let mut rows = buckets
+        .into_iter()
+        .map(|(key, bucket)| bucket.into_row(key))
+        .collect::<Vec<_>>();
     rows.sort_by(|left, right| {
         right
             .total_tokens
             .cmp(&left.total_tokens)
             .then_with(|| left.key.cmp(&right.key))
     });
+    rows
 }
 
 fn query_usage_breakdowns(
@@ -194,9 +201,9 @@ fn query_usage_breakdowns(
         "SELECT CASE WHEN timestamp<=0 THEN '' ELSE COALESCE(date(timestamp,'unixepoch','localtime'),'') END AS day,
                 {hour} AS hour_bucket, instance_id, MAX(instance_name), model, service_tier,
                 MAX(context_input_tokens), SUM(input_tokens), SUM(cached_input_tokens),
-                SUM(output_tokens), SUM(request_count), {project}, CAST(pricing_band AS INTEGER)
+                SUM(output_tokens), SUM(request_count), {project}, CAST(pricing_band AS INTEGER), usage_plan
          FROM ({source}) {where_sql}
-         GROUP BY day{hour_group}, instance_id, model, service_tier, pricing_band{project_group}"
+         GROUP BY day{hour_group}, instance_id, model, service_tier, pricing_band, usage_plan{project_group}"
     );
     let mut statement = conn.prepare(&sql).map_err(|error| error.to_string())?;
     let mut rows = statement
@@ -204,6 +211,7 @@ fn query_usage_breakdowns(
         .map_err(|error| error.to_string())?;
     let mut totals = CodexSessionUsageTotals::default();
     let mut by_model = HashMap::<String, BreakdownBucket>::new();
+    let mut by_plan = HashMap::<String, BreakdownBucket>::new();
     let mut by_instance = HashMap::<String, BreakdownBucket>::new();
     let mut by_project = HashMap::<String, BreakdownBucket>::new();
     let mut by_day = std::collections::BTreeMap::<String, BreakdownBucket>::new();
@@ -231,9 +239,10 @@ fn query_usage_breakdowns(
                 row.get::<_, String>(11)?,
                 row.get::<_, String>(12)?,
                 row.get::<_, u8>(13)?,
+                row.get::<_, String>(14)?,
             ))
         };
-        let (day, hour, instance, name, model, usage, requests, project, path, band) =
+        let (day, hour, instance, name, model, usage, requests, project, path, band, plan) =
             read().map_err(|error| error.to_string())?;
         let priced = Some(model.as_str());
         add_usage_amounts(&mut totals, &usage, requests);
@@ -241,6 +250,10 @@ fn query_usage_breakdowns(
             .entry(model.clone())
             .or_default()
             .add(&model, priced, &usage, requests, band);
+        by_plan
+            .entry(plan.clone())
+            .or_default()
+            .add(&plan, priced, &usage, requests, band);
         by_instance.entry(instance).or_default().add(
             &name,
             priced.filter(|_| include_projects),
@@ -266,33 +279,19 @@ fn query_usage_breakdowns(
                 .add("", priced, &usage, requests, band);
         }
     }
-    let mut by_model = by_model
-        .into_iter()
-        .map(|(key, bucket)| {
-            let mut row = bucket.into_row(key);
-            for group in &mut row.pricing_usage {
-                group.model = None;
-            }
-            row
-        })
-        .collect::<Vec<_>>();
-    let mut by_instance = by_instance
-        .into_iter()
-        .map(|(key, bucket)| bucket.into_row(key))
-        .collect::<Vec<_>>();
-    let mut by_project = by_project
-        .into_iter()
-        .map(|(key, bucket)| bucket.into_row(key))
-        .collect::<Vec<_>>();
-    sort_breakdown_by_tokens(&mut by_model);
-    sort_breakdown_by_tokens(&mut by_instance);
-    sort_breakdown_by_tokens(&mut by_project);
+    let mut by_model = rows_by_tokens(by_model);
+    for row in &mut by_model {
+        for group in &mut row.pricing_usage {
+            group.model = None;
+        }
+    }
 
     Ok(UsageBreakdowns {
         totals,
         by_model,
-        by_instance,
-        by_project,
+        by_plan: rows_by_tokens(by_plan),
+        by_instance: rows_by_tokens(by_instance),
+        by_project: rows_by_tokens(by_project),
         by_day: by_day
             .into_iter()
             .rev()

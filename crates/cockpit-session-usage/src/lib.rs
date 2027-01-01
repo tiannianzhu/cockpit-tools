@@ -42,7 +42,7 @@ const DEFAULT_INSTANCE_ID: &str = "__default__";
 const DEFAULT_INSTANCE_NAME: &str = "默认实例";
 const REQUEST_ID_PREFIX: &str = "codex_session:thread-v1";
 const SEGMENT_REQUEST_ID_PREFIX: &str = "codex_session:thread-v2";
-const USAGE_PARSER_VERSION: i64 = 5;
+const USAGE_PARSER_VERSION: i64 = 8;
 const INSERT_BATCH_SIZE: usize = 32;
 const BATCH_BYTES: u64 = 2 * 1024 * 1024;
 const BATCH_TIME: std::time::Duration = std::time::Duration::from_millis(25);
@@ -129,10 +129,14 @@ pub struct CodexSessionUsageInstanceOption {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexSessionUsageReport {
+    #[serde(default)]
+    pub revision: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_tokens: Option<Vec<CodexSessionTokenStats>>,
     pub totals: CodexSessionUsageTotals,
     pub by_model: Vec<CodexSessionUsageBreakdownRow>,
+    #[serde(default)]
+    pub by_plan: Vec<CodexSessionUsageBreakdownRow>,
     pub by_instance: Vec<CodexSessionUsageBreakdownRow>,
     #[serde(default)]
     pub by_project: Vec<CodexSessionUsageBreakdownRow>,
@@ -175,6 +179,10 @@ pub struct CodexSessionUsageQuery {
     pub to_timestamp: Option<i64>,
     pub instance_id: Option<String>,
     pub model: Option<String>,
+    /// Raw plan labels, including "" for events with no recorded plan.
+    pub usage_plans: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclude_usage_plans: bool,
     pub project_key: Option<String>,
     pub session_id: Option<String>,
     #[serde(default)]
@@ -285,6 +293,7 @@ struct ParsedTokenEvent {
     event_index: Option<u32>,
     model: String,
     service_tier: Option<String>,
+    usage_plan: String,
     timestamp: Option<DateTime<Utc>>,
 }
 
@@ -298,6 +307,7 @@ struct ParsedCodexFile {
     parent: ParentResolution,
     deferred_reason: Option<String>,
     token_events: Vec<ParsedTokenEvent>,
+    request_updates: Vec<RequestUpdate>,
     line_offset: i64,
     has_billable_tokens: bool,
 }
@@ -430,7 +440,8 @@ impl SessionUsageStore {
                 input_tokens INTEGER NOT NULL,
                 cached_input_tokens INTEGER NOT NULL,
                 output_tokens INTEGER NOT NULL,
-                file_path TEXT NOT NULL
+                file_path TEXT NOT NULL,
+                usage_plan TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS session_usage_meta (
                 key TEXT PRIMARY KEY,
@@ -457,9 +468,17 @@ impl SessionUsageStore {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        ensure_group_schema(&tx)?;
         let has_tier = ensure_pricing_columns(&tx, SESSION_USAGE_ROLLUP.source, "session_usage_v2")
             .map_err(|error| error.to_string())?;
-        if !has_tier || get_meta_i64(&tx, "usage_parser_version") != Some(USAGE_PARSER_VERSION) {
+        let had_plan = ensure_usage_plan_column(&tx, SESSION_USAGE_ROLLUP.source)
+            .map_err(|error| error.to_string())?;
+        if !had_plan {
+            drop_session_rollup(&tx, SESSION_USAGE_ROLLUP.prefix).map_err(|e| e.to_string())?;
+        }
+        if !has_tier || !had_plan
+            || get_meta_i64(&tx, "usage_parser_version") != Some(USAGE_PARSER_VERSION)
+        {
             // Reparse after parser changes. Keep old project metadata attached
             // to published usage while resetting the file cursors.
             tx.execute_batch("
@@ -471,7 +490,6 @@ impl SessionUsageStore {
         }
         tx.commit().map_err(|error| error.to_string())?;
         ensure_rewrite_schema(conn)?;
-        ensure_group_schema(conn)?;
         ensure_usage_projects(conn)?;
         SESSION_USAGE_ROLLUP
             .ensure_with_max(conn, Some("context_input_tokens"))
@@ -731,6 +749,7 @@ impl SessionUsageStore {
         let UsageBreakdowns {
             totals,
             by_model,
+            by_plan,
             mut by_instance,
             by_project,
             by_day,
@@ -743,9 +762,11 @@ impl SessionUsageStore {
             }
         }
         Ok(CodexSessionUsageReport {
+            revision: snapshot.generation.clone(),
             session_tokens: Some(snapshot.session_tokens.clone()),
             totals,
             by_model,
+            by_plan,
             by_instance,
             by_project,
             projects_pending: query.include_projects && !usage_projects_complete(&conn),
@@ -782,6 +803,20 @@ impl SessionUsageStore {
         let conn = conn.transaction().map_err(|error| error.to_string())?;
         query_usage_request_page(&conn, query, cursor, &usage_instance_names(instances))
     }
+}
+
+fn ensure_usage_plan_column(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    let present: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1) WHERE name='usage_plan')",
+        [table],
+        |row| row.get(0),
+    )?;
+    if !present {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN usage_plan TEXT NOT NULL DEFAULT ''"
+        ))?;
+    }
+    Ok(present)
 }
 
 fn usage_instance_names(instances: &[UsageInstance]) -> HashMap<String, String> {
@@ -1192,9 +1227,11 @@ fn prior_active_cursor<'a>(
     let filename = filename.file_name()?;
     cursors
         .iter()
-        .filter(|(path, _)| {
+        .filter(|(path, cursor)| {
+            // Parser upgrades zero the active cursor so archived copies must
+            // refresh existing requests instead of skipping them as replay.
             let path = Path::new(path);
-            path.starts_with(&sessions) && path.file_name() == Some(filename)
+            **cursor != (0, 0, 0) && path.starts_with(&sessions) && path.file_name() == Some(filename)
         })
         .max_by_key(|(_, (modified, size, offset))| (*offset, *modified, *size))
         .map(|(path, &cursor)| (path.as_str(), cursor))
@@ -1572,12 +1609,12 @@ fn sync_single_file(
                 .prepare_cached(
                     "INSERT INTO session_usage_events (
                         request_id, instance_id, instance_name, session_id, model, service_tier,
-                        timestamp, input_tokens, cached_input_tokens, output_tokens, file_path
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                        timestamp, input_tokens, cached_input_tokens, output_tokens, file_path, usage_plan
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                     ON CONFLICT(request_id) DO UPDATE SET model=excluded.model, service_tier=excluded.service_tier,
                     timestamp=excluded.timestamp, input_tokens=excluded.input_tokens,
-                    cached_input_tokens=excluded.cached_input_tokens,output_tokens=excluded.output_tokens,file_path=excluded.file_path
-                    WHERE NOT ?12",
+                    cached_input_tokens=excluded.cached_input_tokens,output_tokens=excluded.output_tokens,file_path=excluded.file_path,
+                    usage_plan=excluded.usage_plan WHERE NOT ?13",
                 )
                 .map_err(|error| format!("准备会话用量写入失败: {error}"))?;
             for chunk in to_insert.chunks(INSERT_BATCH_SIZE) {
@@ -1596,6 +1633,7 @@ fn sync_single_file(
                             event.delta.cached_input as i64,
                             event.delta.output as i64,
                             file_path_str,
+                            event.usage_plan,
                             archive_replay,
                         ])
                         .map_err(|error| format!("写入会话用量失败: {error}"))?;
@@ -1615,14 +1653,15 @@ fn sync_single_file(
             file_size,
             parsed.line_offset,
         )?;
+        let prefix = format!("{REQUEST_ID_PREFIX}:{root_thread_id}:");
+        apply_request_updates(
+            &tx, "session_usage_events", &file_path_str, &prefix, parsed.request_updates,
+        )?;
         more |= backfill_guardian_batch(
             &tx,
             "session_usage_events",
             &file_path_str,
-            &format!(
-                "{REQUEST_ID_PREFIX}:{}:",
-                parsed.root_thread_id.as_deref().unwrap_or_default()
-            ),
+            &prefix,
             &mut parsed.checkpoint,
         )?;
         save_parser_checkpoint(&tx, file_path, &parsed.checkpoint)?;
@@ -1746,7 +1785,9 @@ fn parse_codex_file_batch_state(
         state.current_model = "unknown".to_string();
     }
     let mut boundary_pending = previous.boundary_pending;
-    let mut token_events = Vec::new();
+    let mut token_events: Vec<ParsedTokenEvent> = Vec::new();
+    let mut plans = previous.plans.clone();
+    let mut request_updates = Vec::new();
     let mut line_offset = previous.line_offset;
     let mut has_billable_tokens = previous.has_billable_tokens;
     let mut latest_token_totals = previous.latest_token_totals;
@@ -1889,12 +1930,10 @@ fn parse_codex_file_batch_state(
                 let is_usage_record = event_type == "token_usage_record";
                 if !is_usage_record {
                     match payload.get("type").and_then(JsonValue::as_str) {
-                        Some("task_started") => {
-                            state.active_model = Some(state.current_model.clone());
-                            continue;
-                        }
-                        Some("task_complete" | "turn_aborted") => {
-                            state.active_model = None;
+                        Some(kind @ ("task_started" | "task_complete" | "turn_aborted")) => {
+                            // Equal counters in separate tasks are independent requests.
+                            plans = PlanMatcher::default();
+                            state.active_model = (kind == "task_started").then(|| state.current_model.clone());
                             continue;
                         }
                         _ => {}
@@ -1947,9 +1986,6 @@ fn parse_codex_file_batch_state(
                             latest_token_totals = Some(totals);
                         }
                     }
-                    if state.has_usage_records || !state.usage_record_ids.is_empty() {
-                        continue;
-                    }
                     let Some(signature) = parse_token_signature(info) else {
                         continue;
                     };
@@ -1960,6 +1996,25 @@ fn parse_codex_file_batch_state(
                         None,
                     )
                 };
+                let usage_plan = payload
+                    .pointer("/rate_limits/plan_type")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|plan| !is_usage_record && !plan.is_empty())
+                    .map(str::to_ascii_lowercase);
+                let official = state.has_usage_records || !state.usage_record_ids.is_empty();
+                if !is_usage_record && (official || signature.total.is_some()) {
+                    let repeated = state.previous_token_signature.as_ref() == Some(&signature);
+                    if let Some(plan) = usage_plan.as_ref() {
+                        if let Some(update) = plans.snapshot(state.event_index, &signature, plan.clone(), official, repeated) {
+                            update.apply(&mut token_events, &mut request_updates);
+                        }
+                    }
+                    if official {
+                        state.previous_token_signature = Some(signature);
+                        continue;
+                    }
+                }
                 let explicit_model = payload
                     .get("info")
                     .and_then(|info| info.get("model").or_else(|| info.get("model_name")))
@@ -1991,12 +2046,28 @@ fn parse_codex_file_batch_state(
                     }
                 }
                 let has_total_snapshot = total.is_some();
+                let timestamp = parse_timestamp(value.get("timestamp"));
                 let duplicate_snapshot = if let Some(response_id) = response_id {
                     state.has_usage_records = true;
                     let persisted = if let Some(conn)=ledger_conn {
                         conn.query_row("SELECT EXISTS(SELECT 1 FROM session_response_ids WHERE ledger=?1 AND response_id=?2)",params![previous.ledger,response_id],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())?
                     } else { false };
-                    !state.usage_record_ids.insert(response_id) || persisted
+                    let duplicate = !state.usage_record_ids.insert(response_id) || persisted;
+                    // A first snapshot may already be published. Keep its plan
+                    // but prefer the official record's model and timestamp.
+                    if let Some(snapshot) = plans.current.as_ref()
+                        .filter(|s| !official && !duplicate && s.signature.same_request(&signature))
+                    {
+                        RequestUpdate {
+                            index: state.event_index,
+                            plan: snapshot.plan.clone().unwrap_or_default(),
+                            model: explicit_model.clone(),
+                            timestamp,
+                        }.apply(&mut token_events, &mut request_updates);
+                        true
+                    } else {
+                        duplicate
+                    }
                 } else {
                     has_total_snapshot
                         && (state.last_signature_by_source.get(&snapshot_source) == Some(&signature)
@@ -2008,9 +2079,10 @@ fn parse_codex_file_batch_state(
                         .last_signature_by_source
                         .insert(snapshot_source, signature.clone());
                 }
-                state.previous_token_signature = Some(signature.clone());
+                if !is_usage_record {
+                    state.previous_token_signature = Some(signature.clone());
+                }
 
-                let timestamp = parse_timestamp(value.get("timestamp"));
                 // Keep copied counters as a baseline even when their events are excluded.
                 let copied = parent == ParentResolution::LocalContinuation
                     && root_timestamp.is_some_and(|start| timestamp.is_none_or(|at| at < start));
@@ -2052,8 +2124,16 @@ fn parse_codex_file_batch_state(
                     state.event_index = state.event_index.saturating_add(1);
                     Some(state.event_index)
                 };
+                if let Some(index) = nonzero_index {
+                    if let Some(update) = plans.record(index, &signature, usage_plan) {
+                        update.apply(&mut token_events, &mut request_updates);
+                    }
+                } else if !duplicate_snapshot {
+                    plans = PlanMatcher::default();
+                }
                 token_events.push(ParsedTokenEvent {
                     line_offset,
+                    usage_plan: plans.plan(),
                     signature,
                     delta,
                     event_index: nonzero_index,
@@ -2091,7 +2171,7 @@ fn parse_codex_file_batch_state(
     let checkpoint = ParserCheckpoint {
         byte_offset, line_offset, root_meta_seen, root_timestamp, parent, parent_id: parent_id.clone(),
         deferred_reason: deferred_reason.clone(), is_guardian, guardian_model, guardian_prefix_end, boundary_pending,
-        state: state.clone(), has_billable_tokens, complete,
+        state: state.clone(), has_billable_tokens, complete, plans,
         anchor, project, latest_token_totals,
         ..previous
     };
@@ -2103,6 +2183,7 @@ fn parse_codex_file_batch_state(
         parent,
         deferred_reason,
         token_events,
+        request_updates,
         line_offset,
         has_billable_tokens,
     })
@@ -2291,6 +2372,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     include!("checkpoint_tests.rs");
+    include!("usage_plan_tests.rs");
     include!("rebuild_tests.rs");
 
     include!("compressed_tests.rs");
@@ -2301,7 +2383,7 @@ mod tests {
     const CHILD_ID: &str = "00000000-0000-4000-8000-000000000002";
 
     const RAW_USAGE_FIXTURE_SOURCE: &str =
-        "SELECT *, 'Fixture' AS instance_name, 1 AS request_count, input_tokens AS context_input_tokens,
+        "SELECT *, 'Fixture' AS instance_name, '' AS usage_plan, 1 AS request_count, input_tokens AS context_input_tokens,
                 CASE WHEN input_tokens>272000 THEN 2 WHEN input_tokens>=200000 THEN 1 ELSE 0 END AS pricing_band
          FROM session_usage_events";
 

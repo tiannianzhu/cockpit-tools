@@ -1,7 +1,7 @@
 // Parser checkpoints and events commit in the same transaction. Offsets refer to
 // decoded bytes so representation switches preserve the logical rollout.
 static LEDGER_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-const PARSER_CHECKPOINT_VERSION: u32 = 2;
+const PARSER_CHECKPOINT_VERSION: u32 = 5;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ParserCheckpoint {
     version: u32,
@@ -22,6 +22,8 @@ struct ParserCheckpoint {
     boundary_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     latest_token_totals: Option<(u64, u64, u64)>,
+    #[serde(default)]
+    plans: PlanMatcher,
     state: TokenParseState,
     has_billable_tokens: bool,
     replay_matched: usize,
@@ -57,6 +59,7 @@ impl Default for ParserCheckpoint {
             guardian_repair_complete: false,
             boundary_pending: true,
             latest_token_totals: None,
+            plans: PlanMatcher::default(),
             state: TokenParseState::default(),
             has_billable_tokens: false,
             replay_matched: 0,
@@ -356,6 +359,231 @@ fn cleanup_response_ids_batch(conn: &Connection) -> Result<bool, String> {
     set_meta(&tx, "response_gc_cursor", &next.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(false)
+}
+
+// Bound the checkpoint to two adjacent requests and one early snapshot.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct PlanMatcher {
+    current: Option<PlanSnapshot>,
+    previous: Option<PlanSnapshot>,
+    pending: Option<PlanSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PlanSnapshot {
+    signature: TokenUsageSignature,
+    // None is missing evidence. Some("") is a conflict and stays unknown.
+    plan: Option<String>,
+    // Keep the original request counters intact when only last usage matches.
+    provisional: Option<TokenUsageSignature>,
+}
+
+impl PlanSnapshot {
+    fn new(signature: TokenUsageSignature, plan: Option<String>) -> Self {
+        Self {
+            signature,
+            plan,
+            provisional: None,
+        }
+    }
+
+    fn observe(&mut self, plan: String) {
+        match &mut self.plan {
+            Some(current) if *current != plan => current.clear(),
+            Some(_) => {}
+            None => self.plan = Some(plan),
+        }
+    }
+}
+
+impl PlanMatcher {
+    fn plan(&self) -> String {
+        self.current
+            .as_ref()
+            .and_then(|s| s.plan.clone())
+            .unwrap_or_default()
+    }
+
+    fn snapshot(
+        &mut self,
+        index: u32,
+        signature: &TokenUsageSignature,
+        plan: String,
+        official: bool,
+        repeated: bool,
+    ) -> Option<RequestUpdate> {
+        // An exact match takes precedence over any tentative assignment.
+        for (offset, candidate) in [&mut self.current, &mut self.previous]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(record) = candidate else { continue };
+            if offset > 0 && signature.total.is_none() {
+                continue;
+            }
+            if record.signature.same_request(signature) {
+                if let Some(displaced) = record.provisional.take() {
+                    let old_plan = record.plan.take();
+                    if offset == 0 && self.pending.is_none() {
+                        self.pending = Some(PlanSnapshot::new(displaced, old_plan));
+                    }
+                }
+            } else if record.provisional.as_ref() != Some(signature) {
+                continue;
+            }
+            record.observe(plan);
+            return Some(RequestUpdate::plan(
+                index - offset as u32,
+                record.plan.clone().unwrap_or_default(),
+            ));
+        }
+
+        if !official || repeated {
+            return None;
+        }
+        if let Some(record) = self
+            .current
+            .as_mut()
+            .filter(|r| r.plan.is_none() && r.signature.same_last_usage(signature))
+        {
+            record.provisional = Some(signature.clone());
+            record.plan = Some(plan.clone());
+            return Some(RequestUpdate::plan(index, plan));
+        }
+        match &mut self.pending {
+            Some(next) if next.signature == *signature => next.observe(plan),
+            _ => self.pending = Some(PlanSnapshot::new(signature.clone(), Some(plan))),
+        }
+        None
+    }
+
+    fn record(
+        &mut self,
+        index: u32,
+        signature: &TokenUsageSignature,
+        plan: Option<String>,
+    ) -> Option<RequestUpdate> {
+        let mut next = PlanSnapshot::new(signature.clone(), plan);
+        let mut correction = None;
+        self.previous = self.current.take();
+        // If the tentative snapshot came before its own formal record,
+        // reassign it and clear the preceding request in the same transaction.
+        if let Some(prior) = self.previous.as_mut().filter(|r| {
+            signature.total.is_some()
+                && r.provisional
+                    .as_ref()
+                    .is_some_and(|s| s.same_request(signature))
+        }) {
+            prior.provisional = None;
+            next.plan = prior.plan.take();
+            correction = Some(RequestUpdate::plan(index - 1, String::new()));
+        }
+        if let Some(early) = self.pending.take() {
+            if early.signature.same_request(signature) {
+                if let Some(plan) = early.plan {
+                    next.observe(plan);
+                }
+            } else if next.plan.is_none()
+                && early.signature.same_last_usage(signature)
+                && !self
+                    .previous
+                    .as_ref()
+                    .is_some_and(|r| r.signature.same_last_usage(signature))
+            {
+                next.provisional = Some(early.signature);
+                next.plan = early.plan;
+            }
+        }
+        self.current = Some(next);
+        correction
+    }
+}
+
+impl TokenUsageSignature {
+    fn same_request(&self, other: &Self) -> bool {
+        // Legacy snapshots may only contain the cumulative counters.
+        self == other
+            || (self.total.is_some()
+                && self.total == other.total
+                && (self.last.is_none() || other.last.is_none()))
+    }
+
+    fn same_last_usage(&self, other: &Self) -> bool {
+        // UI totals can exclude compaction or inherited usage.
+        self.last.is_some() && self.last == other.last
+    }
+}
+
+// Late snapshots may correct either of the two most recent persisted requests.
+#[derive(Debug)]
+struct RequestUpdate {
+    index: u32,
+    plan: String,
+    model: Option<String>,
+    timestamp: Option<DateTime<Utc>>,
+}
+
+impl RequestUpdate {
+    fn plan(index: u32, plan: String) -> Self {
+        Self {
+            index,
+            plan,
+            model: None,
+            timestamp: None,
+        }
+    }
+
+    fn apply(self, events: &mut [ParsedTokenEvent], previous: &mut Vec<Self>) {
+        if let Some(event) = events
+            .iter_mut()
+            .rev()
+            .find(|e| e.event_index == Some(self.index))
+        {
+            event.usage_plan = self.plan;
+            if let Some(model) = self.model {
+                event.model = model;
+            }
+            if self.timestamp.is_some() {
+                event.timestamp = self.timestamp;
+            }
+        } else if let Some(prior) = previous.iter_mut().find(|prior| prior.index == self.index) {
+            prior.plan = self.plan;
+            if self.model.is_some() {
+                prior.model = self.model;
+            }
+            prior.timestamp = self.timestamp.or(prior.timestamp);
+        } else {
+            previous.push(self);
+        }
+    }
+}
+
+fn apply_request_updates(
+    conn: &Connection,
+    table: &str,
+    path: &str,
+    request_prefix: &str,
+    updates: Vec<RequestUpdate>,
+) -> Result<(), String> {
+    for change in updates {
+        // Replayed prefixes have no row in this rollout.
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET usage_plan=?1, model=COALESCE(?2,model),
+                      timestamp=COALESCE(?3,timestamp) WHERE request_id=?4 AND file_path=?5
+                      AND (usage_plan!=?1 OR model!=?2 OR timestamp!=?3)"
+            ),
+            params![
+                change.plan,
+                change.model,
+                change.timestamp.map(|t| t.timestamp()),
+                format!("{request_prefix}{}", change.index),
+                path
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn backfill_guardian_batch(

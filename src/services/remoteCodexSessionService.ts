@@ -1,3 +1,4 @@
+import type { SessionUsageSource } from '../utils/codexSessionUsageHosts';
 import type { CodexSessionKindFilter } from '../utils/codexSessionFilters';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -44,6 +45,13 @@ export const purgeRemoteSession = (serverId: string, sessionId: string) =>
   invoke('purge_remote_codex_session', { serverId, sessionId });
 export const clearRemoteTrash = (serverId: string) =>
   invoke('clear_remote_codex_session_trash', { serverId });
+export function remoteUsageSource(serverId: string): SessionUsageSource {
+  return {
+    querySessionUsage: query => querySessionUsage(serverId, query),
+    syncSessionUsage: options => syncSessionUsage(serverId, options.query, options.rebuild),
+  };
+}
+
 export const querySessionUsage = (serverId: string, query: import('../types/codex').CodexSessionUsageQuery = {}) =>
   invoke<import('../types/codex').CodexSessionUsageReport>('query_remote_codex_session_usage', { serverId, query });
 // Summary and details can overlap while navigating; share the host scan.

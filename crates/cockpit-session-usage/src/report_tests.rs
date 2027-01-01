@@ -20,6 +20,94 @@ fn report_fixture() -> (PathBuf, SessionUsageStore, Connection) {
 }
 
 #[test]
+fn plan_selection_distinguishes_missing_labels_and_empty_filters() {
+    let (dir, store, conn) = report_fixture();
+    for (plans, exclude, expected) in [
+        (json!(["plus"]), false, 0),
+        (json!([""]), false, 4),
+        (json!([]), false, 0),
+        (json!([]), true, 4),
+        (json!([""]), true, 0),
+        (json!(null), false, 4),
+    ] {
+        let query = serde_json::from_value(json!({
+            "usagePlans": plans, "excludeUsagePlans": exclude,
+        }))
+        .unwrap();
+        assert_eq!(
+            store.query(&query, &[]).unwrap().totals.request_count,
+            expected
+        );
+        assert_eq!(
+            store.query_requests(&query, None, &[]).unwrap().rows.len() as u64,
+            expected
+        );
+    }
+    drop(conn);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn plan_breakdowns_and_filters_keep_published_requests_and_lifetime_totals() {
+    let (dir, store, conn) = report_fixture();
+    conn.execute_batch(
+        "UPDATE session_usage_events SET model='model-a', usage_plan='plus' WHERE request_id='r2';
+         UPDATE session_usage_events SET model='model-b', usage_plan='plus' WHERE request_id='r3';
+         INSERT INTO session_usage_events
+            (request_id,instance_id,instance_name,session_id,model,timestamp,input_tokens,cached_input_tokens,output_tokens,file_path,usage_plan)
+         VALUES ('r5','instance','Instance','s1','model-a',121,50,10,5,'a','pro'),
+                ('r6','instance','Instance','s1','model-a',122,20,1,2,'a','future');",
+    )
+    .unwrap();
+    while !prepare_rewrite_batch(&conn, "a").unwrap() {}
+    let mut query = CodexSessionUsageQuery {
+        from_timestamp: Some(119),
+        to_timestamp: Some(179),
+        include_projects: true,
+        ..Default::default()
+    };
+    let report = store.query(&query, &[]).unwrap();
+    let mut transported: CodexSessionUsageReport =
+        serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
+    assert_eq!(
+        transported
+            .by_plan
+            .iter()
+            .map(|row| (row.key.as_str(), row.total_tokens))
+            .collect::<Vec<_>>(),
+        [("", 120), ("pro", 55), ("plus", 24), ("future", 22)]
+    );
+    let plus = &mut transported.by_plan[2];
+    plus.apply_cost(daily_fixture_price);
+    // model-a: (7 + 3/4 + 40) * 2, model-b: (2 + 1/4 + 4) * 4.
+    assert_eq!(plus.estimated_cost_usd, Some(120.5));
+
+    query.usage_plans = Some(vec!["plus".into(), "pro".into()]);
+    let selected = store.query(&query, &[]).unwrap();
+    assert_eq!(selected.totals.total_tokens, 79);
+    assert_eq!(selected.by_plan.len(), 2);
+    assert_eq!(selected.by_model[0].total_tokens, 75);
+    assert_eq!(selected.by_project[0].total_tokens, 75);
+    assert_eq!(selected.event_count, 6);
+    assert_eq!(selected.session_tokens.unwrap()[0].total_tokens, 217);
+    query.exclude_usage_plans = true;
+    let remainder = store.query(&query, &[]).unwrap();
+    assert_eq!(remainder.totals.total_tokens, 142);
+    let page = store.query_requests(&query, None, &[]).unwrap();
+    assert_eq!(
+        page.rows
+            .iter()
+            .map(|row| (row.request_id.as_str(), row.usage_plan.as_str()))
+            .collect::<Vec<_>>(),
+        [("r6", "future"), ("r1", "")]
+    );
+    query.model = Some("model-a".into());
+    assert_eq!(store.query(&query, &[]).unwrap().totals.total_tokens, 22);
+    drop(conn);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn session_report_range_exact_endpoints_projects_and_active_rewrite() {
     let (dir, store, conn) = report_fixture();
     let mut query = CodexSessionUsageQuery {
@@ -154,6 +242,64 @@ fn session_report_uses_timestamp_indexes_and_noop_sync_reuses_groups() {
     drop(writer);
     drop(conn);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn plan_upgrade_replaces_stale_minute_buckets_without_losing_published_usage() {
+    let (dir, store, conn) = report_fixture();
+    while !prepare_rewrite_batch(&conn, "a").unwrap() {}
+    for current in [SESSION_USAGE_ROLLUP, SESSION_REWRITE_ROLLUP] {
+        drop_session_rollup(&conn, current.prefix).unwrap();
+        conn.execute_batch(&format!(
+            "ALTER TABLE {} DROP COLUMN usage_plan",
+            current.source
+        ))
+        .unwrap();
+        let legacy = usage_rollup::Rollup {
+            dimensions: &[
+                "instance_id",
+                "instance_name",
+                "model",
+                "file_path",
+                "session_id",
+                "service_tier",
+                "pricing_band",
+            ],
+            ..current
+        };
+        legacy
+            .ensure_with_max(&conn, Some("context_input_tokens"))
+            .unwrap();
+        while !legacy.batch(&conn).unwrap() {}
+    }
+    drop(conn);
+
+    let conn = store.open_conn().unwrap();
+    let query = CodexSessionUsageQuery {
+        from_timestamp: Some(120),
+        to_timestamp: Some(179),
+        ..Default::default()
+    };
+    let before = store.query(&query, &[]).unwrap();
+    assert_eq!(before.by_plan[0].key, "");
+    assert_eq!(before.by_plan[0].total_tokens, 24);
+    for current in [SESSION_USAGE_ROLLUP, SESSION_REWRITE_ROLLUP] {
+        while !current.batch(&conn).unwrap() {}
+    }
+    conn.execute(
+        "UPDATE session_usage_events SET usage_plan='free' WHERE request_id='r3'",
+        [],
+    )
+    .unwrap();
+    let after = store.query(&query, &[]).unwrap();
+    let revision = |report: &CodexSessionUsageReport| json!(report)["revision"].clone();
+    assert_ne!(revision(&before), revision(&after));
+    assert_eq!(revision(&after), revision(&store.query(&query, &[]).unwrap()));
+    assert_eq!(after.by_plan[0].total_tokens, 20);
+    assert_eq!(after.by_plan[1].key, "free");
+    assert_eq!(after.by_plan[1].total_tokens, 4);
+    drop(conn);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

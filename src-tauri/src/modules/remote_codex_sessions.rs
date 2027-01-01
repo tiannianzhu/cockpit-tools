@@ -621,7 +621,7 @@ async fn usage_request(
     }
     let mut request = json!({"action":action, "version":format!("{:x}", hash.finalize()),
         "instanceId":server_id, "instanceName":if server.name.is_empty() {server.host} else {server.name},
-        "rebuild":rebuild, "query":query});
+        "rebuild":rebuild, "query":query, "timeZone":iana_time_zone::get_timezone().ok()});
     for install in [false, true] {
         if install {
             request["sources"] = serde_json::to_value(

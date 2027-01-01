@@ -33,6 +33,13 @@ fn run() -> Result<(), String> {
     let store = SessionUsageStore::open_path(request.db_path);
     match request.action.as_str() {
         "query" => {
+            // Unlike the desktop, this short-lived helper has no background indexer.
+            if request.query.include_projects {
+                while matches!(
+                    store.project_backfill_batch()?,
+                    cockpit_session_usage::ProjectBackfillStatus::Pending
+                ) {}
+            }
             let report = store.query(&request.query, &instances)?;
             println!(
                 "{}",

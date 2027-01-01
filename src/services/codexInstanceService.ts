@@ -492,6 +492,8 @@ export async function syncSessionUsage(
     const result = await active.promise;
     if (
       sessionUsageScopeFields.every((field) => (active.query[field] ?? null) === (query[field] ?? null))
+      && JSON.stringify(active.query.usagePlans) === JSON.stringify(query.usagePlans)
+      && Boolean(active.query.excludeUsagePlans) === Boolean(query.excludeUsagePlans)
       && Boolean(active.query.includeProjects) === Boolean(query.includeProjects)
     ) {
       return result;

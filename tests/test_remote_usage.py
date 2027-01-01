@@ -32,10 +32,11 @@ class UsageTransportTest(unittest.TestCase):
     def test_cached_helper_receives_paths_and_query_not_transcripts(self):
         self.cache.mkdir(parents=True)
         binary=self.cache/('helper-'+self.version)
-        binary.write_text('#!/usr/bin/env python3\nimport json,sys\np=json.load(sys.stdin)\nprint(json.dumps(p))\n')
+        binary.write_text('#!/usr/bin/env python3\nimport json,sys,os\np=json.load(sys.stdin)\np["tz"]=os.getenv("TZ")\nprint(json.dumps(p))\n')
         binary.chmod(0o700)
         with patch.object(usage,'build_helper',side_effect=AssertionError('must not rebuild')):
-            result=usage.main(self.request)['report']
+            result=usage.main(dict(self.request, timeZone='Asia/Shanghai'))['report']
+        self.assertEqual(result['tz'], 'Asia/Shanghai')
         self.assertEqual(result['codexHome'],str(self.root))
         self.assertEqual(result['query'],{'fromTimestamp':10})
         self.assertEqual(result['dbPath'],str(self.cache/'usage.sqlite'))

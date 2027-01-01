@@ -21,6 +21,7 @@ async function harness(
   children: { sessionId: string; parentThreadId: string; sessionKind: string }[] = [],
   remote?: {
     invoke: (command: string, payload: any) => Promise<unknown>;
+    aggregate?: boolean;
     list?: () => unknown;
     confirm?: () => boolean;
   },
@@ -32,7 +33,7 @@ async function harness(
   const records = [...sessions, ...children.map(child => ({ ...sessions[0], ...child, title: child.sessionId }))];
   const store = { instances: [], listSessionsAcrossInstances: async () => records,
     getSessionTokenStatsAcrossInstances: async () => [] };
-  const sshStore = { servers: [], error: null, fetchServers: async () => [] };
+  const sshStore = { servers: remote?.aggregate ? [{ id: 'host', name: 'East' }] : [], error: null, fetchServers: async () => [] };
   const sessionListModule: Record<string, any> = {};
   const toolbarModule: Record<string, any> = {};
   const hookModule: Record<string, any> = {};
@@ -52,6 +53,7 @@ async function harness(
     '@tauri-apps/api/core': { invoke: async (command: string, payload: any) => command === 'list_remote_codex_sessions'
       ? remote?.list?.() ?? { sessions: records.map(row => ({ ...row, id: row.sessionId, archived: false })) }
       : remote?.invoke(command, payload) },
+    '../../utils/codexSessionUsageHosts': { combinedUsageSource: (sources: unknown[]) => sources },
     '../../services/remoteCodexSessionService': remoteService,
     './CodexSessionPreview': { SessionPreviewHost: { Provider: 'preview-host' } },
     './CodexSessionUsageBadge': { CodexSessionUsageBadge: 'usage-badge' },
@@ -100,8 +102,12 @@ async function harness(
   };
   if (remote) {
     Object.assign(remoteService, h.loadModule(new URL('../../services/remoteCodexSessionService.ts', import.meta.url)));
-    const remote = h.loadModule(new URL('./RemoteCodexSessionManager.tsx', import.meta.url));
-    h.render(() => renderComponents(remote.RemoteCodexSessionManager({ serverId: 'host', serverName: 'Host' })));
+    if (remote.aggregate) {
+      h.render(() => h.exports.CodexSessionManager({ host: 'all', onHostChange() {} }));
+    } else {
+      const manager = h.loadModule(new URL('./RemoteCodexSessionManager.tsx', import.meta.url));
+      h.render(() => renderComponents(manager.RemoteCodexSessionManager({ serverId: 'host', serverName: 'Host' })));
+    }
   } else h.render(() => {
     const app = h.exports.CodexSessionManager({ host: 'local', onHostChange() {} });
     const findLocal = (tree: any): any => {
@@ -319,4 +325,24 @@ test('selection toolbar overrides inherited fading transitions and reserves nume
   assert.equal(values(`${scope}:disabled`).color, 'var(--text-muted)');
   assert.equal(values('.codex-session-manager__action-count')['font-variant-numeric'], 'tabular-nums');
   assert.equal(values('.codex-session-manager__action-count')['flex-shrink'], '0');
+});
+
+test('all hosts offers only usage and sends account and time filters to the registered remote', async () => {
+  const calls: any[] = [];
+  const app = await harness([], {
+    aggregate: true,
+    invoke: async (command, args) => calls.push([command, args.serverId, args.query]),
+  });
+  try {
+    const panel = app.rendered().find(node => node.type === 'usage-panel');
+    assert.ok(panel.props.aggregate);
+    assert.deepEqual(Array.from(panel.props.source, (s: any) => s.id), ['local', 'host']);
+    assert.equal(app.rows().length, 0);
+    assert.equal(calls.length, 0);
+    const query = { fromTimestamp: 60, toTimestamp: 119, usagePlans: ['pro'] };
+    await panel.props.source[1].querySessionUsage(query);
+    assert.deepEqual(calls, [['query_remote_codex_session_usage', 'host', query]]);
+  } finally {
+    app.h.unmount();
+  }
 });

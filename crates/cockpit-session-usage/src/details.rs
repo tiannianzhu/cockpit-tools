@@ -15,6 +15,7 @@ pub struct CodexSessionUsageRequest {
     pub session_id: String,
     session_title: String,
     model: String,
+    usage_plan: String,
     project_path: String,
     input_tokens: u64,
     cached_input_tokens: u64,
@@ -88,13 +89,24 @@ fn usage_filters(query: &CodexSessionUsageQuery) -> (String, Vec<rusqlite::types
             params.push(value.to_owned().into());
         }
     }
+    if let Some(plans) = &query.usage_plans {
+        let operator = if query.exclude_usage_plans {
+            "NOT IN"
+        } else {
+            "IN"
+        };
+        // SQLite also defines IN () as false and NOT IN () as true.
+        let placeholders = vec!["?"; plans.len()].join(",");
+        conditions.push_str(&format!(" AND usage_plan {operator} ({placeholders})"));
+        params.extend(plans.iter().cloned().map(rusqlite::types::Value::Text));
+    }
     (conditions, params)
 }
 
 fn usage_detail_source() -> String {
     // The live and backup tables can have different column orders after migration.
     let columns = "request_id,timestamp,instance_id,instance_name,session_id,model,service_tier,
-                   input_tokens,cached_input_tokens,output_tokens,file_path";
+                   input_tokens,cached_input_tokens,output_tokens,file_path,usage_plan";
     format!(
         "SELECT {columns} FROM session_usage_events
             WHERE file_path NOT IN (SELECT file_path FROM session_rewrite_state WHERE phase>=1)
@@ -129,7 +141,7 @@ fn query_usage_request_page(
     }
     let sql = format!(
         "SELECT request_id,timestamp,instance_id,instance_name,session_id,session_title,model,
-                project_path,input_tokens,cached_input_tokens,output_tokens,service_tier
+                project_path,input_tokens,cached_input_tokens,output_tokens,service_tier,usage_plan
          FROM ({source}) {conditions}
          ORDER BY timestamp DESC,request_id DESC LIMIT {limit}",
         source = with_usage_projects(&usage_detail_source()),
@@ -157,6 +169,7 @@ fn query_usage_request_page(
                 session_id: row.get(4)?,
                 session_title: row.get(5)?,
                 model,
+                usage_plan: row.get(12)?,
                 project_path: row.get(7)?,
                 input_tokens,
                 cached_input_tokens,

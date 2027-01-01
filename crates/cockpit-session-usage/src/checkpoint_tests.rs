@@ -136,7 +136,7 @@ fn session_rollup_matches_report_before_and_after_backfill_and_append() {
     let store = SessionUsageStore::open_path(dir.join("usage.sqlite"));
     let conn = store.open_conn().unwrap();
     for n in 1..=5 {
-        conn.execute("INSERT INTO session_usage_events VALUES(?1,'i','Instance','s','gpt-5.4',NULL,?2,100,20,10,'f')",params![format!("r{n}"),1_780_000_000+n]).unwrap();
+        conn.execute("INSERT INTO session_usage_events VALUES(?1,'i','Instance','s','gpt-5.4',NULL,?2,100,20,10,'f','')",params![format!("r{n}"),1_780_000_000+n]).unwrap();
     }
     let query = CodexSessionUsageQuery {
         from_timestamp: Some(1_780_000_002),
@@ -165,7 +165,7 @@ fn rewritten_file_keeps_previous_report_until_atomic_publication() {
     let store = SessionUsageStore::open_path(dir.join("usage.sqlite"));
     let conn = store.open_conn().unwrap();
     for n in 1..=80 {
-        conn.execute("INSERT INTO session_usage_events VALUES(?1,'i','Instance','s','gpt-5.4',NULL,?2,100,20,10,'rewritten')",params![format!("r{n}"),1_780_000_000+n]).unwrap();
+        conn.execute("INSERT INTO session_usage_events VALUES(?1,'i','Instance','s','gpt-5.4',NULL,?2,100,20,10,'rewritten','')",params![format!("r{n}"),1_780_000_000+n]).unwrap();
     }
     let query = CodexSessionUsageQuery::default();
     loop {
@@ -181,7 +181,7 @@ fn rewritten_file_keeps_previous_report_until_atomic_publication() {
             .unwrap(),
         0
     );
-    conn.execute("INSERT INTO session_usage_events VALUES('r1','i','Instance','s','gpt-5.4',NULL,1780000001,200,20,10,'rewritten')",[]).unwrap();
+    conn.execute("INSERT INTO session_usage_events VALUES('r1','i','Instance','s','gpt-5.4',NULL,1780000001,200,20,10,'rewritten','')",[]).unwrap();
     assert_eq!(
         store.query(&query, &[]).unwrap().totals.input_tokens,
         8000,
